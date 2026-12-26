@@ -1,0 +1,511 @@
+import { z } from "zod";
+import { McpScope } from "@repo/contracts";
+import { ServersService } from "../../../../servers/service/servers.service.js";
+import { PolicyService } from "../../../../servers/service/policy.service.js";
+import { RevisionsService } from "../../../../servers/service/revisions.service.js";
+import { defineTool } from "../../../core/define-module.js";
+import { assertServerAllowed } from "../helpers.js";
+
+export const fileTools = [
+  defineTool({
+    name: "list_dir",
+    title: "List Directory",
+    description:
+      "List files and directories at a path on an authorized server.",
+    requiredScope: McpScope.READ,
+    readonlyAvailable: true,
+    risk: "low",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().default("/").describe("Absolute directory path"),
+    },
+    exampleArgs: { server_id: "srv_local", path: "/etc" },
+    handler: async ({ server_id, path }) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      return executor.listDir(path);
+    },
+  }),
+
+  defineTool({
+    name: "find_files",
+    title: "Find Files (Glob)",
+    description:
+      "Recursively find files or directories matching a filename glob pattern (e.g. '*.yml', '*.log').",
+    requiredScope: McpScope.READ,
+    readonlyAvailable: true,
+    risk: "low",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Root directory to search"),
+      pattern: z.string().describe("Filename glob pattern (e.g. '*.yaml')"),
+      type: z
+        .enum(["all", "file", "directory"])
+        .optional()
+        .describe("Filter by entry type"),
+      max_depth: z
+        .number()
+        .int()
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Maximum directory depth (default 6)"),
+      max_results: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Maximum results to return (default 100)"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/opt",
+      pattern: "*.yml",
+      type: "file",
+    },
+    handler: async ({
+      server_id,
+      path,
+      pattern,
+      type,
+      max_depth,
+      max_results,
+    }) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      return executor.findFiles({
+        path,
+        pattern,
+        type,
+        maxDepth: max_depth,
+        maxResults: max_results,
+      });
+    },
+  }),
+
+  defineTool({
+    name: "search_files",
+    title: "Search File Contents (Grep)",
+    description:
+      "Recursively search text or regex patterns in files under a directory on an authorized server.",
+    requiredScope: McpScope.READ,
+    readonlyAvailable: true,
+    risk: "low",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Directory or file path to search"),
+      pattern: z.string().describe("Text or regex pattern to search for"),
+      regex: z
+        .boolean()
+        .optional()
+        .describe("Use extended regex (default false = literal string)"),
+      case_sensitive: z
+        .boolean()
+        .optional()
+        .describe("Case-sensitive match (default false)"),
+      glob: z
+        .string()
+        .optional()
+        .describe("Optional filename glob filter (e.g. '*.conf')"),
+      max_results: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Maximum matches to return (default 100)"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/etc/nginx",
+      pattern: "proxy_pass",
+      glob: "*.conf",
+    },
+    handler: async ({
+      server_id,
+      path,
+      pattern,
+      regex,
+      case_sensitive,
+      glob,
+      max_results,
+    }) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      return executor.searchFiles({
+        path,
+        pattern,
+        regex,
+        caseSensitive: case_sensitive,
+        glob,
+        maxResults: max_results,
+      });
+    },
+  }),
+
+  defineTool({
+    name: "read_file",
+    title: "Read File (Full, Range, or Tail)",
+    description:
+      "Read a UTF-8 text file completely, by line range (start_line/end_line), or last N lines (tail_lines) for large log files.",
+    requiredScope: McpScope.READ,
+    readonlyAvailable: true,
+    risk: "low",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Absolute file path to read"),
+      start_line: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("Optional 1-indexed start line"),
+      end_line: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("Optional 1-indexed end line (inclusive)"),
+      tail_lines: z
+        .number()
+        .int()
+        .min(1)
+        .max(5000)
+        .optional()
+        .describe("Read only the last N lines (ideal for large logs)"),
+      line_numbers: z
+        .boolean()
+        .optional()
+        .describe("Prefix lines with line numbers"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/var/log/syslog",
+      tail_lines: 100,
+      line_numbers: true,
+    },
+    handler: async ({
+      server_id,
+      path,
+      start_line,
+      end_line,
+      tail_lines,
+      line_numbers,
+    }) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      return executor.readFile(path, {
+        startLine: start_line,
+        endLine: end_line,
+        tailLines: tail_lines,
+        lineNumbers: line_numbers,
+      });
+    },
+  }),
+
+  defineTool({
+    name: "edit_file",
+    title: "Edit File (Search & Replace)",
+    description:
+      "Replace an exact text block in a file without rewriting the entire file (requires mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "medium",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Absolute file path to edit"),
+      old_text: z.string().min(1).describe("Exact text block to find"),
+      new_text: z.string().describe("Replacement text block"),
+      replace_all: z
+        .boolean()
+        .optional()
+        .describe(
+          "Replace all occurrences (default false = require unique match)",
+        ),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/etc/nginx/sites-available/app.conf",
+      old_text: "proxy_pass http://127.0.0.1:3000;",
+      new_text: "proxy_pass http://127.0.0.1:3400;",
+    },
+    auditMeta: ({ server_id, path, old_text, new_text, replace_all }) => ({
+      serverId: server_id,
+      args: {
+        server_id,
+        path,
+        oldTextLength: old_text.length,
+        newTextLength: new_text.length,
+        replace_all: Boolean(replace_all),
+      },
+    }),
+    handler: async ({ server_id, path, old_text, new_text, replace_all }, ctx) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      let revisionId: string | null = null;
+      try {
+        const previousContent = await executor.readFile(path);
+        revisionId = RevisionsService.createSnapshot({
+          serverId: server_id,
+          path,
+          previousContent,
+          operation: "edit_file",
+          userId: ctx.token.userId,
+          userName: ctx.token.userName,
+        });
+      } catch {
+        // ignore snapshot errors on unreadable files
+      }
+      const editRes = await executor.editFile(path, {
+        oldText: old_text,
+        newText: new_text,
+        replaceAll: replace_all,
+      });
+      return { ...editRes, revisionId };
+    },
+  }),
+
+  defineTool({
+    name: "write_file",
+    title: "Write File",
+    description:
+      "Write or overwrite a UTF-8 text file on an authorized server (requires mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "medium",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Absolute file path to write"),
+      content: z.string().describe("File contents"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/tmp/example.txt",
+      content: "Hello from PrivateMCP\n",
+    },
+    auditMeta: ({ server_id, path, content }) => ({
+      serverId: server_id,
+      args: { server_id, path, contentLength: content.length },
+    }),
+    handler: async ({ server_id, path, content }, ctx) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+      let revisionId: string | null = null;
+      try {
+        const previousContent = await executor.readFile(path);
+        revisionId = RevisionsService.createSnapshot({
+          serverId: server_id,
+          path,
+          previousContent,
+          operation: "write_file",
+          userId: ctx.token.userId,
+          userName: ctx.token.userName,
+        });
+      } catch {
+        // new file (no previous version to snapshot)
+      }
+      await executor.writeFile(path, content);
+      return {
+        ok: true,
+        path,
+        bytesWritten: Buffer.byteLength(content, "utf8"),
+        revisionId,
+      };
+    },
+  }),
+
+  defineTool({
+    name: "rollback_file",
+    title: "Rollback File / List Revisions",
+    description:
+      "List automatic pre-edit file backups or restore a file to a previous revision_id (requires mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "medium",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      revision_id: z
+        .string()
+        .optional()
+        .describe("Revision ID to restore; omit to list recent revisions"),
+      path: z
+        .string()
+        .optional()
+        .describe("Optional file path filter when listing revisions"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/etc/nginx/nginx.conf",
+    },
+    handler: async ({ server_id, revision_id, path }) => {
+      if (!revision_id) {
+        return {
+          revisions: RevisionsService.list(server_id, path),
+        };
+      }
+      const { record: rev, previousContent } =
+        RevisionsService.getById(revision_id);
+      if (rev.serverId !== server_id) {
+        throw new Error(
+          `Access denied: revision '${revision_id}' belongs to a different server`,
+        );
+      }
+      const { record: srv, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(srv, rev.path);
+      await executor.writeFile(rev.path, previousContent);
+      return {
+        ok: true,
+        restoredRevisionId: rev.id,
+        path: rev.path,
+        bytesRestored: Buffer.byteLength(previousContent, "utf8"),
+      };
+    },
+  }),
+
+  defineTool({
+    name: "transfer_file",
+    title: "Transfer File Between Servers",
+    description:
+      "Stream a binary-safe file directly between two authorized servers (up to 25 MB, requires mcp:read + mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "medium",
+    inputSchema: {
+      source_server_id: z.string().describe("Source server ID"),
+      source_path: z.string().describe("Absolute path on source server"),
+      target_server_id: z.string().describe("Destination server ID"),
+      target_path: z.string().describe("Absolute path on destination server"),
+    },
+    exampleArgs: {
+      source_server_id: "srv_local",
+      source_path: "/tmp/release.tar.gz",
+      target_server_id: "srv_remote",
+      target_path: "/opt/releases/release.tar.gz",
+    },
+    auditMeta: ({
+      source_server_id,
+      source_path,
+      target_server_id,
+      target_path,
+    }) => ({
+      serverId: target_server_id,
+      args: { source_server_id, source_path, target_server_id, target_path },
+    }),
+    handler: async (
+      { source_server_id, source_path, target_server_id, target_path },
+      ctx,
+    ) => {
+      if (!ctx.hasScope(McpScope.READ)) {
+        throw new Error(
+          "Insufficient scope: 'mcp:read' is also required for transfer_file",
+        );
+      }
+      assertServerAllowed(ctx.token, source_server_id);
+      assertServerAllowed(ctx.token, target_server_id);
+
+      const src = ServersService.getExecutor(source_server_id);
+      const dst = ServersService.getExecutor(target_server_id);
+      PolicyService.assertPathAllowed(src.record, source_path);
+      PolicyService.assertPathAllowed(dst.record, target_path);
+
+      const data = await src.executor.readFileBuffer(source_path);
+      await dst.executor.writeFileBuffer(target_path, data);
+      return {
+        ok: true,
+        sourceServerId: source_server_id,
+        sourcePath: source_path,
+        targetServerId: target_server_id,
+        targetPath: target_path,
+        bytesTransferred: data.length,
+      };
+    },
+  }),
+
+  defineTool({
+    name: "delete_file",
+    title: "Delete File / Directory (with Auto-Backup)",
+    description:
+      "Delete a file (with automatic backup snapshot for rollback_file) or directory when recursive: true (requires mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "high",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      path: z.string().describe("Absolute path to delete"),
+      recursive: z
+        .boolean()
+        .optional()
+        .describe("Allow deleting directories recursively (default false)"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      path: "/tmp/old-cache.log",
+      recursive: false,
+    },
+    auditMeta: ({ server_id, path, recursive }) => ({
+      serverId: server_id,
+      args: { server_id, path, recursive: Boolean(recursive) },
+    }),
+    handler: async ({ server_id, path, recursive }, ctx) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, path);
+
+      let revisionId: string | null = null;
+      if (!recursive) {
+        try {
+          const previousContent = await executor.readFile(path);
+          revisionId = RevisionsService.createSnapshot({
+            serverId: server_id,
+            path,
+            previousContent,
+            operation: "delete_file",
+            userId: ctx.token.userId,
+            userName: ctx.token.userName,
+          });
+        } catch {
+          // ignore if binary/unreadable/directory
+        }
+      }
+
+      await executor.deleteFile(path, { recursive });
+      return {
+        ok: true,
+        path,
+        recursive: Boolean(recursive),
+        revisionId,
+      };
+    },
+  }),
+
+  defineTool({
+    name: "move_file",
+    title: "Move / Rename File or Directory",
+    description:
+      "Atomically move or rename a file or directory on the same server (requires mcp:write).",
+    requiredScope: McpScope.WRITE,
+    readonlyAvailable: false,
+    risk: "medium",
+    inputSchema: {
+      server_id: z.string().describe("Target server ID"),
+      source_path: z.string().describe("Current absolute path"),
+      target_path: z.string().describe("New absolute destination path"),
+    },
+    exampleArgs: {
+      server_id: "srv_local",
+      source_path: "/etc/nginx/sites-available/app.conf",
+      target_path: "/etc/nginx/sites-available/app.conf.bak",
+    },
+    handler: async ({ server_id, source_path, target_path }) => {
+      const { record, executor } = ServersService.getExecutor(server_id);
+      PolicyService.assertPathAllowed(record, source_path);
+      PolicyService.assertPathAllowed(record, target_path);
+      await executor.moveFile(source_path, target_path);
+      return {
+        ok: true,
+        sourcePath: source_path,
+        targetPath: target_path,
+      };
+    },
+  }),
+];

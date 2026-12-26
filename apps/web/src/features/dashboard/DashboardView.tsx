@@ -1,0 +1,610 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  Activity,
+  ArrowUpRight,
+  Blocks,
+  Check,
+  Copy,
+  Globe,
+  KeyRound,
+  LayoutDashboard,
+  RefreshCw,
+  Route,
+  ShieldCheck,
+  Terminal,
+  Wrench,
+} from "lucide-react";
+import {
+  AuditStatus,
+  SseEventType,
+  type AuditLogEntry,
+  type DashboardSummary,
+} from "@repo/contracts";
+import { apiRequest } from "../../common/lib/api-client";
+import { useSSE } from "../../common/hooks/useSSE";
+import { useAuth } from "../../context/AuthContext";
+import { useToast } from "../../common/context/ToastContext";
+import { Badge } from "../../common/components/ui/Badge";
+import { Button } from "../../common/components/ui/Button";
+import { Card } from "../../common/components/ui/Card";
+import { Skeleton } from "../../common/components/ui/Skeleton";
+import { cn, formatRelativeTime } from "../../common/lib/utils";
+
+type SummaryTab = "audit" | "tools";
+
+function DonutGauge({
+  percentage,
+  label,
+  sublabel,
+  tone = "accent",
+}: {
+  percentage: number;
+  label: string;
+  sublabel: string;
+  tone?: "accent" | "success";
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percentage)));
+  const radius = 56;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="relative mx-auto flex h-44 w-44 items-center justify-center">
+      <svg className="h-full w-full -rotate-90" viewBox="0 0 140 140">
+        <circle
+          cx="70"
+          cy="70"
+          r={radius}
+          fill="none"
+          strokeWidth="12"
+          className="stroke-muted"
+        />
+        <circle
+          cx="70"
+          cy="70"
+          r={radius}
+          fill="none"
+          strokeWidth="12"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className={cn(
+            "transition-all duration-500",
+            tone === "success" ? "stroke-success" : "stroke-accent",
+          )}
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+        <span className="text-[11px] font-medium text-content-muted">
+          {label}
+        </span>
+        <span className="mt-0.5 text-2xl font-bold tabular-nums tracking-tight text-content-primary">
+          {clamped}%
+        </span>
+        <span className="mt-0.5 text-[11px] text-content-muted">
+          {sublabel}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function DashboardView() {
+  const { user, config } = useAuth();
+  const navigate = useNavigate();
+  const toast = useToast();
+
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [summaryTab, setSummaryTab] = useState<SummaryTab>("audit");
+
+  const loadSummary = useCallback(
+    async (withSpinner = false) => {
+      if (withSpinner) setRefreshing(true);
+      try {
+        const data = await apiRequest<DashboardSummary>("/dashboard/summary");
+        setSummary(data);
+      } catch {
+        if (withSpinner) {
+          toast.error("Failed to refresh dashboard");
+        }
+      } finally {
+        setLoading(false);
+        if (withSpinner) setRefreshing(false);
+      }
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
+
+  useSSE({
+    [SseEventType.AUDIT_LOG_CREATED]: (payload) => {
+      const entry = payload as AuditLogEntry;
+      setSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              audit: {
+                ...prev.audit,
+                total: prev.audit.total + 1,
+                last24h: prev.audit.last24h + 1,
+                success:
+                  prev.audit.success +
+                  (entry.status === AuditStatus.SUCCESS ? 1 : 0),
+                error:
+                  prev.audit.error +
+                  (entry.status === AuditStatus.ERROR ? 1 : 0),
+                denied:
+                  prev.audit.denied +
+                  (entry.status === AuditStatus.DENIED ? 1 : 0),
+              },
+              recentLogs: [entry, ...prev.recentLogs].slice(0, 15),
+            }
+          : prev,
+      );
+    },
+    [SseEventType.SERVER_STATUS_UPDATED]: () => void loadSummary(),
+    [SseEventType.TOKEN_REVOKED]: () => void loadSummary(),
+    [SseEventType.API_KEY_UPDATED]: () => void loadSummary(),
+    [SseEventType.PROVIDER_UPDATED]: () => void loadSummary(),
+  });
+
+  const copyText = (key: string, value: string, label: string) => {
+    void navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    toast.success("Copied to clipboard", `${label} endpoint URL copied.`);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const mcpUrl = config?.mcpEndpoint || `${window.location.origin}/mcp`;
+  const mcpRoUrl =
+    config?.mcpReadonlyEndpoint || `${window.location.origin}/mcp-readonly`;
+
+  const displayOrigin = useMemo(() => {
+    try {
+      return new URL(mcpUrl).host;
+    } catch {
+      return mcpUrl;
+    }
+  }, [mcpUrl]);
+
+  const toolStats = useMemo(() => {
+    const tools = summary?.tools ?? [];
+    const total = tools.length;
+    const readonly = tools.filter((t) => t.readonlyAvailable).length;
+    const mutating = total - readonly;
+    const highRisk = tools.filter((t) => t.risk === "high").length;
+    const readonlyPct = total > 0 ? Math.round((readonly / total) * 100) : 0;
+    return { total, readonly, mutating, highRisk, readonlyPct };
+  }, [summary?.tools]);
+
+  const auditSuccessRate = useMemo(() => {
+    if (!summary || summary.audit.total === 0) return 100;
+    return Math.round((summary.audit.success / summary.audit.total) * 100);
+  }, [summary]);
+
+  return (
+    <div className="max-w-6xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-2xl font-bold tracking-tight text-content-primary flex items-center gap-2.5">
+            <LayoutDashboard className="h-6 w-6 text-accent" />
+            <span>Dashboard</span>
+          </h1>
+          <p className="text-sm text-content-muted mt-0.5">
+            Welcome back{user?.name ? `, ${user.name}` : ""}. Overview of your
+            MCP providers, credentials, and recent activity.
+          </p>
+        </div>
+
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={refreshing}
+          onClick={() => void loadSummary(true)}
+          className="shrink-0 self-start sm:self-auto"
+        >
+          <RefreshCw
+            className={cn("h-3.5 w-3.5", refreshing && "animate-spin")}
+          />
+          <span>Refresh</span>
+        </Button>
+      </div>
+
+      {/* 4-Column Summary Cards */}
+      {loading && !summary ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <Skeleton className="h-28 rounded-2xl" />
+          <Skeleton className="h-28 rounded-2xl" />
+          <Skeleton className="h-28 rounded-2xl" />
+          <Skeleton className="h-28 rounded-2xl" />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <Card
+            variant="interactive"
+            className="p-4"
+            onClick={() => navigate("/tools")}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-content-muted">
+                MCP Tools
+              </span>
+              <div className="h-8 w-8 rounded-xl bg-accent-subtle text-accent flex items-center justify-center">
+                <Wrench className="h-4 w-4" />
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tabular-nums text-content-primary">
+                {toolStats.total}
+              </span>
+              <span className="text-xs text-content-muted">exposed</span>
+            </div>
+            <p className="mt-1 text-xs text-content-muted">
+              {toolStats.readonly} read-only · {toolStats.mutating} write/exec
+            </p>
+          </Card>
+
+          <Card
+            variant="interactive"
+            className="p-4"
+            onClick={() => navigate("/providers")}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-content-muted">
+                Providers
+              </span>
+              <div className="h-8 w-8 rounded-xl bg-success-subtle text-success flex items-center justify-center">
+                <Blocks className="h-4 w-4" />
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tabular-nums text-content-primary">
+                {summary?.modules.length ?? 0}
+              </span>
+              <span className="text-xs text-content-muted">active</span>
+            </div>
+            <p className="mt-1 text-xs text-content-muted">
+              {summary?.servers.online ?? 0}/{summary?.servers.total ?? 0} hosts
+              online
+            </p>
+          </Card>
+
+          <Card
+            variant="interactive"
+            className="p-4"
+            onClick={() => navigate("/access")}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-content-muted">
+                Credentials
+              </span>
+              <div className="h-8 w-8 rounded-xl bg-info-subtle text-info flex items-center justify-center">
+                <KeyRound className="h-4 w-4" />
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tabular-nums text-content-primary">
+                {(summary?.apiKeys.active ?? 0) +
+                  (summary?.oauth.activeTokens ?? 0)}
+              </span>
+              <span className="text-xs text-content-muted">active</span>
+            </div>
+            <p className="mt-1 text-xs text-content-muted">
+              {summary?.apiKeys.active ?? 0} API keys ·{" "}
+              {summary?.oauth.activeTokens ?? 0} OAuth tokens
+            </p>
+          </Card>
+
+          <Card
+            variant="interactive"
+            className="p-4"
+            onClick={() => navigate("/audit")}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-content-muted">
+                Calls (24h)
+              </span>
+              <div className="h-8 w-8 rounded-xl bg-elevated border border-border-subtle text-content-secondary flex items-center justify-center">
+                <Activity className="h-4 w-4" />
+              </div>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tabular-nums text-content-primary">
+                {summary?.audit.last24h ?? 0}
+              </span>
+              <span className="text-xs text-content-muted">
+                ({auditSuccessRate}% ok)
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-content-muted">
+              {summary?.audit.total ?? 0} total · {summary?.audit.denied ?? 0}{" "}
+              denied
+            </p>
+          </Card>
+        </div>
+      )}
+
+      {/* Quick-Connect MCP Endpoints Bar */}
+      <Card className="p-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="h-9 w-9 rounded-xl bg-accent-subtle text-accent flex items-center justify-center shrink-0">
+              <Globe className="h-4.5 w-4.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-semibold text-content-primary">
+                  Streamable HTTP Endpoints
+                </span>
+                <Badge variant="default">{displayOrigin}</Badge>
+              </div>
+              <p className="text-xs text-content-muted truncate">
+                Supports OAuth and API keys.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => copyText("rw", mcpUrl, "/mcp")}
+              title={mcpUrl}
+            >
+              {copiedKey === "rw" ? (
+                <Check className="h-3.5 w-3.5 text-success" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 text-content-muted" />
+              )}
+              <span className="font-mono">/mcp</span>
+            </Button>
+
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => copyText("ro", mcpRoUrl, "/mcp-readonly")}
+              title={mcpRoUrl}
+            >
+              {copiedKey === "ro" ? (
+                <Check className="h-3.5 w-3.5 text-success" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 text-content-muted" />
+              )}
+              <span className="font-mono">/mcp-readonly</span>
+            </Button>
+
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate("/endpoints")}
+            >
+              <Route className="h-3.5 w-3.5" />
+              <span>Manage Endpoints</span>
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      {/* Main 2-Column Workspace Grid */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left: Recent Activity */}
+        <Card className="flex flex-col gap-4 lg:col-span-7">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Terminal className="h-4 w-4 text-accent" />
+              <div>
+                <h2 className="text-sm font-semibold text-content-primary">
+                  Recent Activity
+                </h2>
+                <p className="text-xs text-content-muted">
+                  Latest MCP tool calls and events across your endpoints
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate("/audit")}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline cursor-pointer"
+            >
+              View all
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {loading && !summary ? (
+            <div className="space-y-2.5">
+              <Skeleton className="h-12 w-full rounded-xl" />
+              <Skeleton className="h-12 w-full rounded-xl" />
+              <Skeleton className="h-12 w-full rounded-xl" />
+            </div>
+          ) : !summary || summary.recentLogs.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center rounded-2xl border border-dashed border-border-default bg-canvas/50 px-6 py-12 text-center text-xs text-content-muted">
+              No MCP tool executions yet. Copy an endpoint above to connect your
+              MCP client.
+            </div>
+          ) : (
+            <div className="divide-y divide-border-subtle overflow-hidden rounded-2xl border border-border-subtle bg-canvas/60">
+              {summary.recentLogs.slice(0, 10).map((log) => (
+                <div
+                  key={log.id}
+                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition-colors hover:bg-surface-hover/60"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "h-2 w-2 shrink-0 rounded-full",
+                          log.status === AuditStatus.SUCCESS
+                            ? "bg-success"
+                            : log.status === AuditStatus.DENIED
+                              ? "bg-warning"
+                              : "bg-danger",
+                        )}
+                      />
+                      <code className="font-mono font-semibold text-content-primary">
+                        {log.toolName}
+                      </code>
+                      {log.serverName && (
+                        <Badge variant="default">{log.serverName}</Badge>
+                      )}
+                      <Badge
+                        variant={
+                          log.status === AuditStatus.SUCCESS
+                            ? "success"
+                            : log.status === AuditStatus.DENIED
+                              ? "warning"
+                              : "danger"
+                        }
+                      >
+                        {log.status}
+                      </Badge>
+                    </div>
+                    <div className="mt-0.5 truncate pl-3.5 text-[11px] text-content-muted">
+                      {log.userName || "Unknown"} via{" "}
+                      {log.clientName || "MCP Client"} · {log.durationMs}ms
+                    </div>
+                  </div>
+                  <span className="shrink-0 tabular-nums text-[11px] text-content-muted">
+                    {formatRelativeTime(log.createdAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        {/* Right: Activity & Tool Summary */}
+        <Card className="flex flex-col justify-between gap-4 lg:col-span-5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-content-primary">
+              Activity &amp; Tools
+            </h2>
+            <span className="flex items-center gap-1 text-[11px] text-content-muted">
+              <ShieldCheck className="h-3.5 w-3.5 text-success" />
+              Policies active
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 rounded-xl border border-border-default bg-canvas p-1">
+            <button
+              type="button"
+              onClick={() => setSummaryTab("audit")}
+              className={cn(
+                "rounded-lg py-1.5 text-xs font-semibold transition-all cursor-pointer",
+                summaryTab === "audit"
+                  ? "bg-surface-hover text-content-primary border border-border-default"
+                  : "text-content-muted hover:text-content-primary border border-transparent",
+              )}
+            >
+              Audit Summary
+            </button>
+            <button
+              type="button"
+              onClick={() => setSummaryTab("tools")}
+              className={cn(
+                "rounded-lg py-1.5 text-xs font-semibold transition-all cursor-pointer",
+                summaryTab === "tools"
+                  ? "bg-surface-hover text-content-primary border border-border-default"
+                  : "text-content-muted hover:text-content-primary border border-transparent",
+              )}
+            >
+              Tool Mix
+            </button>
+          </div>
+
+          {summaryTab === "audit" ? (
+            <>
+              <DonutGauge
+                percentage={auditSuccessRate}
+                label="Success rate"
+                sublabel={`${summary?.audit.success ?? 0} / ${summary?.audit.total ?? 0} calls`}
+                tone="accent"
+              />
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    Calls (24h)
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-content-primary">
+                    {summary?.audit.last24h ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    Total Recorded
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-content-primary">
+                    {summary?.audit.total ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">Denied</div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-warning">
+                    {summary?.audit.denied ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">Errors</div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-danger">
+                    {summary?.audit.error ?? 0}
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <DonutGauge
+                percentage={toolStats.readonlyPct}
+                label="Read-only"
+                sublabel={`${toolStats.readonly} / ${toolStats.total} tools`}
+                tone="success"
+              />
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    Total MCP Tools
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-content-primary">
+                    {toolStats.total}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    Read-Only Safe
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-success">
+                    {toolStats.readonly}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    Write &amp; Exec
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-accent">
+                    {toolStats.mutating}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border-subtle bg-canvas px-3.5 py-2.5">
+                  <div className="text-[11px] text-content-muted">
+                    High Risk
+                  </div>
+                  <div className="mt-0.5 text-base font-bold tabular-nums text-danger">
+                    {toolStats.highRisk}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}

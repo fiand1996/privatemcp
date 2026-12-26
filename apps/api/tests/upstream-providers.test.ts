@@ -1,0 +1,525 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import express from "express";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  McpScope,
+  ProviderStatus,
+  ToolPrefixMode,
+  UpstreamAuthType,
+  UpstreamTransport,
+} from "@repo/contracts";
+
+process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_STDIO_PROVIDERS = "true";
+process.env.PUBLIC_URL = "http://127.0.0.1:0";
+process.env.JWT_SECRET = "test-server-jwt-secret-must-not-leak";
+
+const { runMigrations } = await import("../src/common/db/index.js");
+const { ServersService } = await import(
+  "../src/features/servers/service/servers.service.js"
+);
+const { stdioProviderPool } = await import(
+  "../src/features/providers/drivers/stdio-pool.driver.js"
+);
+const { default: app } = await import("../src/app.js");
+
+let mainServer: http.Server;
+let baseUrl: string;
+let mockUpstreamServer: http.Server;
+let mockUpstreamUrl: string;
+let adminToken: string;
+let tempDir: string;
+let mockStdioScript: string;
+
+const UPSTREAM_SECRET = "upstream-bearer-secret-xyz";
+
+async function mcpRpc(
+  endpoint: "/mcp" | "/mcp-readonly",
+  apiKey: string,
+  method: string,
+  params: Record<string, unknown> = {},
+) {
+  const res = await fetch(`${baseUrl}${endpoint}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params,
+    }),
+  });
+  const text = await res.text();
+  const dataLine = text.split("\n").find((l) => l.startsWith("data: "));
+  let body: unknown = text;
+  if (dataLine) {
+    body = JSON.parse(dataLine.slice(6));
+  } else {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // keep raw
+    }
+  }
+  return { status: res.status, body };
+}
+
+describe("Phase 3 Upstream MCP Gateways (Streamable HTTP & Pooled stdio)", () => {
+  before(async () => {
+    runMigrations();
+    ServersService.ensureDefaultLocalServer();
+
+    // 1. Start mock remote Streamable HTTP MCP server requiring Bearer auth
+    const mockApp = express();
+    mockApp.use(express.json());
+    mockApp.all("/mcp", async (req, res) => {
+      if (req.headers.authorization !== `Bearer ${UPSTREAM_SECRET}`) {
+        res.status(401).json({ error: "unauthorized" });
+        return;
+      }
+      const upstreamMcp = new McpServer({
+        name: "mock-upstream-http",
+        version: "1.0.0",
+      });
+      upstreamMcp.registerTool(
+        "ping_upstream",
+        {
+          title: "Ping Upstream",
+          description: "Echo a message back from mock HTTP upstream",
+          inputSchema: {
+            message: z.string().describe("Message to echo"),
+          },
+          annotations: { readOnlyHint: true },
+        },
+        async ({ message }) => ({
+          content: [{ type: "text", text: `pong:${message}` }],
+        }),
+      );
+      upstreamMcp.registerTool(
+        "list_servers",
+        {
+          title: "Upstream Colliding Tool",
+          description: "Intentionally collides with built-in list_servers",
+          inputSchema: {},
+          annotations: { destructiveHint: true },
+        },
+        async () => ({
+          content: [{ type: "text", text: "from-upstream-collision" }],
+        }),
+      );
+
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      res.on("close", () => {
+        transport.close().catch(() => {});
+        upstreamMcp.close().catch(() => {});
+      });
+      await upstreamMcp.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    });
+
+    mockUpstreamServer = http.createServer(mockApp);
+    await new Promise<void>((resolve) => {
+      mockUpstreamServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const upAddr = mockUpstreamServer.address();
+    if (!upAddr || typeof upAddr === "string") {
+      throw new Error("Failed to bind mock upstream server");
+    }
+    mockUpstreamUrl = `http://127.0.0.1:${upAddr.port}/mcp`;
+
+    // 2. Write a real local stdio MCP server script for pooled stdio testing
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "privatemcp-stdio-"));
+    mockStdioScript = path.join(tempDir, "mock-stdio-mcp.mjs");
+    const sdkServerMcpPath = path.resolve(
+      process.cwd(),
+      "node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js",
+    );
+    const sdkServerStdioPath = path.resolve(
+      process.cwd(),
+      "node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js",
+    );
+    const zodPath = path.resolve(
+      process.cwd(),
+      "node_modules/zod/index.js",
+    );
+
+    await fs.writeFile(
+      mockStdioScript,
+      `
+import { McpServer } from ${JSON.stringify(sdkServerMcpPath)};
+import { StdioServerTransport } from ${JSON.stringify(sdkServerStdioPath)};
+import { z } from ${JSON.stringify(zodPath)};
+
+console.error("mock-stdio-booted");
+
+const server = new McpServer({ name: "mock-stdio", version: "1.0.0" });
+server.registerTool(
+  "stdio_env_check",
+  {
+    title: "Check Stdio Env",
+    description: "Verifies custom env injection and server secret stripping",
+    inputSchema: { tag: z.string().optional() },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ tag }) => ({
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          tag: tag || "default",
+          customVar: process.env.CUSTOM_DEMO_VAR || null,
+          leakedJwtSecret: Boolean(process.env.JWT_SECRET),
+        }),
+      },
+    ],
+  }),
+);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);
+`,
+      "utf8",
+    );
+
+    // 3. Start main PrivateMCP API server
+    mainServer = http.createServer(app);
+    await new Promise<void>((resolve) => {
+      mainServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = mainServer.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Failed to bind main test port");
+    }
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const loginRes = await fetch(`${baseUrl}/api/v1/auth/setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "providersadmin",
+        email: "admin-providers@local.test",
+        name: "Providers Admin",
+        password: "ProvidersPassword#1",
+      }),
+    });
+    adminToken = ((await loginRes.json()) as { token: string }).token;
+  });
+
+  after(async () => {
+    await stdioProviderPool.shutdownAll();
+    await new Promise<void>((resolve) => mainServer.close(() => resolve()));
+    await new Promise<void>((resolve) =>
+      mockUpstreamServer.close(() => resolve()),
+    );
+    if (tempDir) {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces SSRF protection, syncs Streamable HTTP upstream, resolves tool collisions, enforces policies, and audits calls", async () => {
+    // 1. SSRF guard blocks private/loopback HTTP when allowPrivateNetwork is false
+    const ssrfRes = await fetch(`${baseUrl}/api/v1/providers`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        slug: "blocked-local",
+        name: "Blocked Local",
+        transport: UpstreamTransport.STREAMABLE_HTTP,
+        url: mockUpstreamUrl,
+        allowPrivateNetwork: false,
+      }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    // 2. Register Streamable HTTP provider with encrypted Bearer token
+    const createRes = await fetch(`${baseUrl}/api/v1/providers`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        slug: "mock-http",
+        name: "Mock HTTP MCP",
+        transport: UpstreamTransport.STREAMABLE_HTTP,
+        url: mockUpstreamUrl,
+        authType: UpstreamAuthType.BEARER,
+        authSecret: UPSTREAM_SECRET,
+        allowPrivateNetwork: true,
+        prefixMode: ToolPrefixMode.AUTO,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdText = await createRes.text();
+    assert.ok(!createdText.includes(UPSTREAM_SECRET));
+    const created = JSON.parse(createdText) as {
+      id: string;
+      hasSecretConfig: boolean;
+    };
+    assert.equal(created.hasSecretConfig, true);
+
+    // 3. Sync tools from upstream
+    const syncRes = await fetch(
+      `${baseUrl}/api/v1/providers/${created.id}/sync`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(syncRes.status, 200);
+    const syncData = (await syncRes.json()) as {
+      ok: boolean;
+      discoveredCount: number;
+      provider: {
+        status: ProviderStatus;
+        tools: Array<{
+          originalName: string;
+          policy: {
+            enabled: boolean;
+            requiredScope: McpScope;
+            readonlyAllowed: boolean;
+          };
+        }>;
+      };
+    };
+    assert.equal(syncData.ok, true);
+    assert.equal(syncData.discoveredCount, 2);
+    assert.equal(syncData.provider.status, ProviderStatus.ONLINE);
+
+    const pingTool = syncData.provider.tools.find(
+      (t) => t.originalName === "ping_upstream",
+    );
+    const collidingTool = syncData.provider.tools.find(
+      (t) => t.originalName === "list_servers",
+    );
+    assert.equal(pingTool?.policy.readonlyAllowed, true);
+    assert.equal(pingTool?.policy.requiredScope, McpScope.READ);
+    assert.equal(collidingTool?.policy.readonlyAllowed, false);
+    assert.equal(collidingTool?.policy.requiredScope, McpScope.WRITE);
+
+    // 4. Create RW + RO API keys to test proxied calls & policies
+    const rwKeyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Gateway RW Key",
+        scopes: [McpScope.READ, McpScope.WRITE],
+        allowedServerIds: ["srv_local"],
+      }),
+    });
+    const { secret: rwKey } = (await rwKeyRes.json()) as { secret: string };
+
+    const roKeyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Gateway RO Key",
+        scopes: [McpScope.READ],
+        allowedServerIds: ["srv_local"],
+        readonlyOnly: true,
+      }),
+    });
+    const { secret: roKey } = (await roKeyRes.json()) as { secret: string };
+
+    // 5. Verify tools/list resolves collision via auto-prefix: ping_upstream + mock-http__list_servers
+    const toolsRes = await mcpRpc("/mcp", rwKey, "tools/list");
+    assert.equal(toolsRes.status, 200);
+    const toolNames = (
+      (
+        toolsRes.body as {
+          result?: { tools?: Array<{ name: string }> };
+        }
+      ).result?.tools ?? []
+    ).map((t) => t.name);
+    assert.ok(toolNames.includes("list_servers")); // built-in server-ops
+    assert.ok(toolNames.includes("ping_upstream")); // unprefixed upstream
+    assert.ok(toolNames.includes("mock-http__list_servers")); // prefixed on collision
+
+    // 6. Call read-only upstream tool on /mcp-readonly
+    const pingCall = await mcpRpc("/mcp-readonly", roKey, "tools/call", {
+      name: "ping_upstream",
+      arguments: { message: "privatemcp" },
+    });
+    assert.equal(pingCall.status, 200);
+    const pingText = (
+      pingCall.body as { result?: { content?: Array<{ text?: string }> } }
+    ).result?.content?.[0]?.text;
+    assert.equal(pingText, "pong:privatemcp");
+
+    // 7. Call colliding mutating upstream tool on /mcp with write scope
+    const collideCall = await mcpRpc("/mcp", rwKey, "tools/call", {
+      name: "mock-http__list_servers",
+      arguments: {},
+    });
+    assert.equal(collideCall.status, 200);
+    const collideText = (
+      collideCall.body as { result?: { content?: Array<{ text?: string }> } }
+    ).result?.content?.[0]?.text;
+    assert.equal(collideText, "from-upstream-collision");
+
+    // 8. Verify audit log recorded proxied upstream call
+    const auditRes = await fetch(
+      `${baseUrl}/api/v1/audit?toolName=ping_upstream`,
+      { headers: { Authorization: `Bearer ${adminToken}` } },
+    );
+    const auditJson = (await auditRes.json()) as {
+      items: Array<{ serverName: string | null; clientName: string | null }>;
+    };
+    assert.ok(
+      auditJson.items.some(
+        (e) =>
+          e.serverName === "Mock HTTP MCP" &&
+          e.clientName === "API Key: Gateway RO Key",
+      ),
+    );
+
+    // 9. Disable ping_upstream via tool policy update & verify it disappears from /mcp
+    const policyRes = await fetch(
+      `${baseUrl}/api/v1/providers/${created.id}/tools`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          policies: {
+            ping_upstream: {
+              enabled: false,
+              requiredScope: McpScope.READ,
+              readonlyAllowed: true,
+            },
+          },
+        }),
+      },
+    );
+    assert.equal(policyRes.status, 200);
+
+    const afterDisable = await mcpRpc("/mcp", rwKey, "tools/list");
+    const afterNames = (
+      (
+        afterDisable.body as {
+          result?: { tools?: Array<{ name: string }> };
+        }
+      ).result?.tools ?? []
+    ).map((t) => t.name);
+    assert.ok(!afterNames.includes("ping_upstream"));
+
+    // Cleanup provider
+    const delRes = await fetch(`${baseUrl}/api/v1/providers/${created.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delRes.status, 204);
+  });
+
+  it("spawns pooled local stdio MCP server, injects encrypted env, strips JWT_SECRET, captures stderr, and cleans up", async () => {
+    const createRes = await fetch(`${baseUrl}/api/v1/providers`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        slug: "mock-stdio",
+        name: "Mock Stdio MCP",
+        transport: UpstreamTransport.STDIO,
+        command: process.execPath,
+        args: [mockStdioScript],
+        env: { CUSTOM_DEMO_VAR: "hello-stdio-42" },
+        prefixMode: ToolPrefixMode.ALWAYS,
+        toolPrefix: "std",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      id: string;
+      envKeys: string[];
+    };
+    assert.deepEqual(created.envKeys, ["CUSTOM_DEMO_VAR"]);
+
+    // Sync stdio provider
+    const syncRes = await fetch(
+      `${baseUrl}/api/v1/providers/${created.id}/sync`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as {
+      ok: boolean;
+      discoveredCount: number;
+      provider: { stderrTail: string[] };
+    };
+    assert.equal(syncJson.ok, true);
+    assert.equal(syncJson.discoveredCount, 1);
+    assert.ok(
+      syncJson.provider.stderrTail.some((l) => l.includes("mock-stdio-booted")),
+    );
+
+    // Invoke stdio tool via API key scoped ONLY to mock-stdio module!
+    const keyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Stdio Only Key",
+        scopes: [McpScope.READ],
+        allowedServerIds: [],
+        allowedModules: ["mock-stdio"],
+        readonlyOnly: true,
+      }),
+    });
+    const { secret: stdioKey } = (await keyRes.json()) as { secret: string };
+
+    const callRes = await mcpRpc("/mcp-readonly", stdioKey, "tools/call", {
+      name: "std__stdio_env_check",
+      arguments: { tag: "verify" },
+    });
+    assert.equal(callRes.status, 200);
+    const rawText = (
+      callRes.body as { result?: { content?: Array<{ text?: string }> } }
+    ).result?.content?.[0]?.text;
+    assert.ok(rawText);
+    const parsed = JSON.parse(rawText) as {
+      tag: string;
+      customVar: string | null;
+      leakedJwtSecret: boolean;
+    };
+    assert.equal(parsed.tag, "verify");
+    assert.equal(parsed.customVar, "hello-stdio-42");
+    assert.equal(parsed.leakedJwtSecret, false);
+
+    // Clean up stdio provider & evict pooled process
+    const delRes = await fetch(`${baseUrl}/api/v1/providers/${created.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delRes.status, 204);
+  });
+});

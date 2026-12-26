@@ -1,0 +1,73 @@
+name: CI (App — Web, API & Contracts)
+
+concurrency:
+  group: ci-app-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: ["main", "dev"]
+    paths:
+      - "apps/api/**"
+      - "apps/web/**"
+      - "packages/**"
+      - "turbo.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "Dockerfile"
+      - ".github/workflows/ci-app.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "apps/api/**"
+      - "apps/web/**"
+      - "packages/**"
+      - "turbo.json"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "Dockerfile"
+      - ".github/workflows/ci-app.yml"
+  workflow_dispatch:
+
+jobs:
+  lint-typecheck-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Verify toolchain
+        run: |
+          node -v
+          pnpm -v
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify strict design tokens
+        run: |
+          if grep -rnE '(#[0-9a-fA-F]{3,8}\b|bg-black|text-white|bg-(slate|zinc|gray|neutral|stone|red|blue|green|indigo|violet)-|text-(slate|zinc|gray|neutral|stone|red|blue|green|indigo|violet)-)' apps/web/src --include='*.tsx'; then
+            echo "Found forbidden raw hex or default Tailwind palette classes in TSX files."
+            exit 1
+          fi
+
+      - name: Run lint
+        run: pnpm lint
+
+      - name: Run build (types & bundle)
+        run: pnpm build
+
+      - name: Run API tests
+        run: pnpm --filter api test

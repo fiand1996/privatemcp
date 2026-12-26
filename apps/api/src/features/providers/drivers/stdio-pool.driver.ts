@@ -1,0 +1,308 @@
+import crypto from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { DiscoveredUpstreamTool } from "@repo/contracts";
+import { CONFIG } from "../../../common/config/index.js";
+import { ForbiddenError } from "../../../common/errors/index.js";
+import { createScopedLogger } from "../../../common/logger/index.js";
+
+const log = createScopedLogger("StdioProviderPool");
+
+const MAX_STDERR_LINES = 80;
+const BLOCKED_ENV_KEYS = new Set([
+  "JWT_SECRET",
+  "ENCRYPTION_KEY",
+  "OIDC_CLIENT_SECRET",
+  "DATABASE_URL",
+  "METRICS_API_KEY",
+]);
+
+export interface StdioConnectionConfig {
+  providerId: string;
+  command: string;
+  args: string[];
+  cwd?: string | null;
+  env: Record<string, string>;
+  timeoutMs: number;
+  idleTimeoutMs: number;
+}
+
+interface PooledStdioEntry {
+  client: Client;
+  transport: StdioClientTransport;
+  fingerprint: string;
+  idleTimer: NodeJS.Timeout | null;
+  stderrLines: string[];
+  closed: boolean;
+}
+
+function buildSanitizedEnv(
+  customEnv: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (BLOCKED_ENV_KEYS.has(key)) continue;
+    out[key] = value;
+  }
+  for (const [key, value] of Object.entries(customEnv)) {
+    if (BLOCKED_ENV_KEYS.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function computeFingerprint(config: StdioConnectionConfig): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        command: config.command,
+        args: config.args,
+        cwd: config.cwd ?? null,
+        env: config.env,
+      }),
+    )
+    .digest("hex");
+}
+
+class StdioProviderPoolImpl {
+  private readonly pool = new Map<string, PooledStdioEntry>();
+  private readonly pending = new Map<string, Promise<PooledStdioEntry>>();
+  private readonly lastStderr = new Map<string, string[]>();
+
+  private assertEnabled(): void {
+    if (!CONFIG.ENABLE_STDIO_PROVIDERS) {
+      throw new ForbiddenError(
+        "Local stdio MCP providers are disabled (set ENABLE_STDIO_PROVIDERS=true to enable)",
+      );
+    }
+  }
+
+  private pushStderr(providerId: string, chunk: string): void {
+    const lines = chunk
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) return;
+
+    const buf = this.lastStderr.get(providerId) ?? [];
+    buf.push(...lines);
+    if (buf.length > MAX_STDERR_LINES) {
+      buf.splice(0, buf.length - MAX_STDERR_LINES);
+    }
+    this.lastStderr.set(providerId, buf);
+
+    const entry = this.pool.get(providerId);
+    if (entry) {
+      entry.stderrLines = buf;
+    }
+  }
+
+  private scheduleIdle(providerId: string, entry: PooledStdioEntry, idleMs: number): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+    }
+    const effectiveIdle = Math.max(5_000, idleMs || CONFIG.STDIO_IDLE_TIMEOUT_MS);
+    entry.idleTimer = setTimeout(() => {
+      log.info({ providerId }, "Closing idle stdio MCP provider process");
+      void this.evict(providerId);
+    }, effectiveIdle);
+    entry.idleTimer.unref();
+  }
+
+  private async getOrSpawn(
+    config: StdioConnectionConfig,
+  ): Promise<PooledStdioEntry> {
+    this.assertEnabled();
+    const fingerprint = computeFingerprint(config);
+
+    const existing = this.pool.get(config.providerId);
+    if (existing && !existing.closed && existing.fingerprint === fingerprint) {
+      this.scheduleIdle(config.providerId, existing, config.idleTimeoutMs);
+      return existing;
+    }
+
+    if (existing) {
+      await this.evict(config.providerId);
+    }
+
+    const inflight = this.pending.get(config.providerId);
+    if (inflight) {
+      return inflight;
+    }
+
+    const spawnPromise = (async (): Promise<PooledStdioEntry> => {
+      this.lastStderr.set(config.providerId, []);
+      const transport = new StdioClientTransport({
+        command: config.command,
+        args: config.args,
+        cwd: config.cwd || undefined,
+        env: buildSanitizedEnv(config.env),
+        stderr: "pipe",
+      });
+
+      if (transport.stderr) {
+        transport.stderr.on("data", (buf: Buffer | string) => {
+          this.pushStderr(config.providerId, buf.toString());
+        });
+      }
+
+      const client = new Client(
+        { name: "privatemcp-gateway", version: "0.2.0" },
+        { capabilities: {} },
+      );
+
+      const entry: PooledStdioEntry = {
+        client,
+        transport,
+        fingerprint,
+        idleTimer: null,
+        stderrLines: this.lastStderr.get(config.providerId) ?? [],
+        closed: false,
+      };
+
+      transport.onclose = () => {
+        entry.closed = true;
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        if (this.pool.get(config.providerId) === entry) {
+          this.pool.delete(config.providerId);
+        }
+      };
+
+      transport.onerror = (err) => {
+        this.pushStderr(config.providerId, `[transport error] ${err.message}`);
+      };
+
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          client.connect(transport),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `stdio MCP server '${config.command}' failed to initialize within ${config.timeoutMs}ms`,
+                ),
+              );
+            }, config.timeoutMs);
+            timer.unref();
+          }),
+        ]);
+      } catch (err) {
+        await client.close().catch(() => {});
+        await transport.close().catch(() => {});
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      this.pool.set(config.providerId, entry);
+      this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
+      return entry;
+    })();
+
+    this.pending.set(config.providerId, spawnPromise);
+    try {
+      return await spawnPromise;
+    } finally {
+      this.pending.delete(config.providerId);
+    }
+  }
+
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(`stdio MCP request timed out after ${timeoutMs}ms`),
+            );
+          }, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async discoverTools(
+    config: StdioConnectionConfig,
+  ): Promise<DiscoveredUpstreamTool[]> {
+    const entry = await this.getOrSpawn(config);
+    this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
+    const res = await this.withTimeout(
+      entry.client.listTools(),
+      config.timeoutMs,
+    );
+    return (res.tools ?? []).map((t) => ({
+      name: t.name,
+      title: t.title,
+      description: t.description,
+      inputSchema:
+        t.inputSchema && typeof t.inputSchema === "object"
+          ? (t.inputSchema as Record<string, unknown>)
+          : { type: "object", properties: {} },
+      annotations: t.annotations
+        ? {
+            readOnlyHint: t.annotations.readOnlyHint,
+            destructiveHint: t.annotations.destructiveHint,
+            idempotentHint: t.annotations.idempotentHint,
+            openWorldHint: t.annotations.openWorldHint,
+          }
+        : undefined,
+    }));
+  }
+
+  async callTool(
+    config: StdioConnectionConfig,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
+    const entry = await this.getOrSpawn(config);
+    this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
+    const res = await this.withTimeout(
+      entry.client.callTool({ name: toolName, arguments: args }),
+      config.timeoutMs,
+    );
+    const content = Array.isArray(res.content)
+      ? (res.content as Array<Record<string, unknown>>)
+      : [
+          {
+            type: "text",
+            text: JSON.stringify(res.toolResult ?? res, null, 2),
+          },
+        ];
+    return {
+      content,
+      isError: Boolean(res.isError),
+    };
+  }
+
+  getStderrTail(providerId: string): string[] {
+    return [...(this.lastStderr.get(providerId) ?? [])];
+  }
+
+  async evict(providerId: string): Promise<void> {
+    const entry = this.pool.get(providerId);
+    if (!entry) return;
+    this.pool.delete(providerId);
+    entry.closed = true;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    await entry.client.close().catch(() => {});
+    await entry.transport.close().catch(() => {});
+  }
+
+  async shutdownAll(): Promise<void> {
+    const ids = Array.from(this.pool.keys());
+    await Promise.all(ids.map((id) => this.evict(id)));
+  }
+}
+
+export const stdioProviderPool = new StdioProviderPoolImpl();
