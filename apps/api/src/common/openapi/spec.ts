@@ -5,7 +5,7 @@ export function buildOpenApiSpec() {
     openapi: "3.1.0",
     info: {
       title: "PrivateMCP API",
-      version: "0.1.0",
+      version: CONFIG.APP_VERSION,
       description:
         "Self-hosted MCP Gateway API with OAuth 2.1, optional OIDC SSO, and scoped API keys.",
     },

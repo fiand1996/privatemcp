@@ -4,6 +4,7 @@ import {
   ProviderStatus,
   ServerStatus,
 } from "@repo/contracts";
+import { CONFIG } from "../../../common/config/index.js";
 import { ServersService } from "../../servers/service/servers.service.js";
 import { OAuthService } from "../../oauth/service/oauth.service.js";
 import { ApiKeysService } from "../../api-keys/service/api-keys.service.js";
@@ -61,7 +62,7 @@ export class DashboardService {
 
     return {
       status: "ok",
-      version: process.env.APP_VERSION || "0.1.0",
+      version: CONFIG.APP_VERSION,
       timestamp: Date.now(),
       tools: {
         total: tools.length,

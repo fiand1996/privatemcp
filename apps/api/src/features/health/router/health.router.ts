@@ -1,11 +1,12 @@
 import { Router } from "express";
+import { CONFIG } from "../../../common/config/index.js";
 
 export const healthRouter = Router();
 
 healthRouter.get("/ready", (_req, res) => {
   res.json({
     status: "ok",
-    version: process.env.APP_VERSION || "0.1.0",
+    version: CONFIG.APP_VERSION,
     timestamp: Date.now(),
   });
 });

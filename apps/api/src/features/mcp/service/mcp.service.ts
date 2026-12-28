@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { McpModuleDescriptor, McpToolDescriptor } from "@repo/contracts";
+import { CONFIG } from "../../../common/config/index.js";
 import type { VerifiedMcpToken } from "../../oauth/service/oauth.service.js";
 import type { McpMountOptions } from "../core/types.js";
 import { McpProviderRegistry } from "../core/registry.js";
@@ -64,7 +65,7 @@ export class McpService {
 
     const server = new McpServer({
       name: serverName,
-      version: "0.2.0",
+      version: CONFIG.APP_VERSION,
     });
 
     const { mountedTools } = mcpRegistry.mountIntoServer(server, token, {

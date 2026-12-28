@@ -149,7 +149,7 @@ class StdioProviderPoolImpl {
       }
 
       const client = new Client(
-        { name: "privatemcp-gateway", version: "0.2.0" },
+        { name: "privatemcp-gateway", version: CONFIG.APP_VERSION },
         { capabilities: {} },
       );
 

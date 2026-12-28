@@ -297,4 +297,23 @@ export class JobsService {
     }
     return toRecord(job);
   }
+
+  static cancelAllRunning(reason = "Cancelled due to server shutdown"): number {
+    let cancelled = 0;
+    for (const job of jobsMap.values()) {
+      if (job.status !== JobStatus.RUNNING) continue;
+      clearTimeout(job.timer);
+      try {
+        job.handle.cancel();
+      } catch {
+        // ignore cancellation errors during shutdown
+      }
+      job.status = JobStatus.CANCELLED;
+      job.finishedAt = Date.now();
+      job.errorMessage = reason;
+      sseManager.broadcast(SseEventType.JOB_UPDATED, toRecord(job));
+      cancelled += 1;
+    }
+    return cancelled;
+  }
 }
