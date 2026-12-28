@@ -85,6 +85,13 @@
       "when": 1798459479978,
       "tag": "0011_add_provider_auto_enable_new_tools",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798463084244,
+      "tag": "0012_add_upstream_oauth",
+      "breakpoints": true
     }
   ]
 }

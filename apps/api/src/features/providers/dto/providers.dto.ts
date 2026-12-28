@@ -11,6 +11,18 @@ import {
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
+export const upstreamOAuthConfigSchema = z.object({
+  issuerUrl: z.string().trim().max(2048).nullable().optional(),
+  authorizationUrl: z.string().trim().max(2048).nullable().optional(),
+  tokenUrl: z.string().trim().max(2048).nullable().optional(),
+  registrationUrl: z.string().trim().max(2048).nullable().optional(),
+  clientId: z.string().trim().max(512).nullable().optional(),
+  clientSecret: z.string().max(8192).nullable().optional(),
+  scopes: z.string().trim().max(1024).nullable().optional(),
+  audience: z.string().trim().max(512).nullable().optional(),
+  clearClientSecret: z.boolean().optional(),
+});
+
 export const createUpstreamProviderSchema = z
   .object({
     slug: z
@@ -32,6 +44,7 @@ export const createUpstreamProviderSchema = z
     authHeaderName: z.string().trim().max(128).optional(),
     authSecret: z.string().max(8192).optional(),
     customHeaders: z.record(z.string(), z.string()).optional(),
+    oauth: upstreamOAuthConfigSchema.optional(),
     allowPrivateNetwork: z.boolean().optional().default(false),
     timeoutMs: z.number().int().min(1000).max(300_000).optional(),
     command: z.string().trim().max(512).optional(),
@@ -66,6 +79,17 @@ export const createUpstreamProviderSchema = z
           message: "URL is required for HTTP/SSE providers",
         });
       }
+      if (
+        val.authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS &&
+        (!val.oauth?.clientId || val.oauth.clientId.trim().length === 0)
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["oauth", "clientId"],
+          message:
+            "Client ID is required for OAuth 2.1 client credentials providers",
+        });
+      }
     }
   });
 
@@ -79,6 +103,7 @@ export const updateUpstreamProviderSchema = z.object({
   authHeaderName: z.string().trim().max(128).nullable().optional(),
   authSecret: z.string().max(8192).optional(),
   customHeaders: z.record(z.string(), z.string()).optional(),
+  oauth: upstreamOAuthConfigSchema.optional(),
   clearSecretConfig: z.boolean().optional(),
   allowPrivateNetwork: z.boolean().optional(),
   timeoutMs: z.number().int().min(1000).max(300_000).optional(),

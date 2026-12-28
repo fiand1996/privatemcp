@@ -10,6 +10,7 @@ import {
   updateUpstreamProviderSchema,
 } from "../dto/providers.dto.js";
 import { ProvidersService } from "../service/providers.service.js";
+import { UpstreamOAuthService } from "../service/upstream-oauth.service.js";
 
 export class ProvidersController {
   static list(_req: Request, res: Response, next: NextFunction): void {
@@ -52,8 +53,21 @@ export class ProvidersController {
           transport: created.transport,
           url: created.url,
           command: created.command,
+          authType: created.authType,
           allowPrivateNetwork: created.allowPrivateNetwork,
           autoEnableNewTools: created.autoEnableNewTools,
+          ...(input.oauth
+            ? {
+                oauthClientId: input.oauth.clientId ?? null,
+                oauthIssuerUrl: input.oauth.issuerUrl ?? null,
+                oauthAuthorizationUrl: input.oauth.authorizationUrl ?? null,
+                oauthTokenUrl: input.oauth.tokenUrl ?? null,
+                oauthRegistrationUrl: input.oauth.registrationUrl ?? null,
+                oauthScopes: input.oauth.scopes ?? null,
+                oauthAudience: input.oauth.audience ?? null,
+                oauthClientSecretConfigured: Boolean(input.oauth.clientSecret),
+              }
+            : {}),
         },
       });
       res.status(201).json(created);
@@ -108,6 +122,26 @@ export class ProvidersController {
         auditDetails.customHeaderKeys = Object.keys(input.customHeaders);
       if (input.env !== undefined)
         auditDetails.envKeys = Object.keys(input.env);
+      if (input.oauth !== undefined) {
+        if (input.oauth.clientId !== undefined)
+          auditDetails.oauthClientId = input.oauth.clientId;
+        if (input.oauth.issuerUrl !== undefined)
+          auditDetails.oauthIssuerUrl = input.oauth.issuerUrl;
+        if (input.oauth.authorizationUrl !== undefined)
+          auditDetails.oauthAuthorizationUrl = input.oauth.authorizationUrl;
+        if (input.oauth.tokenUrl !== undefined)
+          auditDetails.oauthTokenUrl = input.oauth.tokenUrl;
+        if (input.oauth.registrationUrl !== undefined)
+          auditDetails.oauthRegistrationUrl = input.oauth.registrationUrl;
+        if (input.oauth.scopes !== undefined)
+          auditDetails.oauthScopes = input.oauth.scopes;
+        if (input.oauth.audience !== undefined)
+          auditDetails.oauthAudience = input.oauth.audience;
+        if (input.oauth.clientSecret)
+          auditDetails.oauthClientSecretUpdated = true;
+        if (input.oauth.clearClientSecret)
+          auditDetails.oauthClientSecretCleared = true;
+      }
 
       AuditService.recordAdminMutation({
         actor: req.dashboardUser,
@@ -220,6 +254,61 @@ export class ProvidersController {
         },
       });
       res.json(result.provider);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async authorizeOAuth(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      const id = String(req.params.id);
+      const result = await UpstreamOAuthService.startAuthorization(
+        id,
+        req.dashboardUser!,
+      );
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async oauthCallback(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const { redirectTo } = await UpstreamOAuthService.handleCallback({
+        state:
+          typeof req.query.state === "string" ? req.query.state : undefined,
+        code: typeof req.query.code === "string" ? req.query.code : undefined,
+        error:
+          typeof req.query.error === "string" ? req.query.error : undefined,
+        errorDescription:
+          typeof req.query.error_description === "string"
+            ? req.query.error_description
+            : undefined,
+      });
+      res.redirect(302, redirectTo);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async disconnectOAuth(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      const id = String(req.params.id);
+      await UpstreamOAuthService.disconnect(id, req.dashboardUser);
+      res.json(ProvidersService.getDetail(id));
     } catch (err) {
       next(err);
     }

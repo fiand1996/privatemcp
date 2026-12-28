@@ -32,6 +32,7 @@ export const mcpProviders = sqliteTable(
       .default(UpstreamAuthType.NONE),
     authHeaderName: text("auth_header_name"),
     encryptedAuthJson: text("encrypted_auth_json"),
+    oauthMetaJson: text("oauth_meta_json"),
     allowPrivateNetwork: integer("allow_private_network", { mode: "boolean" })
       .notNull()
       .default(false),
@@ -62,5 +63,30 @@ export const mcpProviders = sqliteTable(
   (table) => [
     index("mcp_providers_enabled_idx").on(table.enabled),
     index("mcp_providers_kind_idx").on(table.kind),
+  ],
+);
+
+export const upstreamOAuthStates = sqliteTable(
+  "upstream_oauth_states",
+  {
+    stateHash: text("state_hash").primaryKey(),
+    providerId: text("provider_id").notNull(),
+    userId: text("user_id").notNull(),
+    userName: text("user_name").notNull(),
+    encryptedCodeVerifier: text("encrypted_code_verifier").notNull(),
+    redirectUri: text("redirect_uri").notNull(),
+    resource: text("resource").notNull(),
+    tokenUrl: text("token_url").notNull(),
+    clientId: text("client_id").notNull(),
+    encryptedClientSecret: text("encrypted_client_secret"),
+    tokenEndpointAuthMethod: text("token_endpoint_auth_method").notNull(),
+    scopes: text("scopes"),
+    expiresAt: integer("expires_at").notNull(),
+    usedAt: integer("used_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("upstream_oauth_states_provider_idx").on(table.providerId),
+    index("upstream_oauth_states_expires_idx").on(table.expiresAt),
   ],
 );

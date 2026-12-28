@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,8 @@ import {
   ChevronUp,
   Clock,
   Globe,
+  KeyRound,
+  LogOut,
   Play,
   RefreshCw,
   Save,
@@ -25,9 +27,12 @@ import {
   ProviderStatus,
   SseEventType,
   ToolDriftChangeKind,
+  UpstreamAuthType,
+  UpstreamOAuthStatus,
   UpstreamToolReviewStatus,
   UserRole,
   type SyncProviderResult,
+  type UpstreamOAuthAuthorizeResponse,
   type UpstreamProviderDetail,
   type UpstreamProviderToolItem,
   type UpstreamToolPolicy,
@@ -71,8 +76,39 @@ function formatJsonBlock(value: unknown): string {
   }
 }
 
+function formatTokenExpiry(expiresAt: number | null): string {
+  if (!expiresAt) return "No expiry";
+  const diffSec = Math.round((expiresAt - Date.now()) / 1000);
+  if (diffSec <= 0) return `Expired ${formatRelativeTime(expiresAt)}`;
+  if (diffSec < 60) return `Expires in ${diffSec}s`;
+  const mins = Math.round(diffSec / 60);
+  if (mins < 60) return `Expires in ${mins}m`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `Expires in ${hours}h`;
+  return `Expires in ${Math.round(hours / 24)}d`;
+}
+
+function getOAuthStatusBadge(status: UpstreamOAuthStatus): {
+  label: string;
+  variant: "success" | "warning" | "danger" | "default";
+} {
+  switch (status) {
+    case UpstreamOAuthStatus.CONNECTED:
+      return { label: "Connected", variant: "success" };
+    case UpstreamOAuthStatus.PENDING_AUTHORIZATION:
+      return { label: "Authorization required", variant: "warning" };
+    case UpstreamOAuthStatus.EXPIRED:
+      return { label: "Expired — reconnect required", variant: "danger" };
+    case UpstreamOAuthStatus.ERROR:
+      return { label: "Error", variant: "danger" };
+    default:
+      return { label: "Not configured", variant: "default" };
+  }
+}
+
 export function ProviderDetailView() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
@@ -92,6 +128,8 @@ export function ProviderDetailView() {
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [updatingMode, setUpdatingMode] = useState(false);
+  const [authorizingOAuth, setAuthorizingOAuth] = useState(false);
+  const [disconnectingOAuth, setDisconnectingOAuth] = useState(false);
   const [approvingKey, setApprovingKey] = useState<string | null>(null);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>(
     {},
@@ -138,6 +176,33 @@ export function ProviderDetailView() {
   useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
+
+  useEffect(() => {
+    if (!id) return;
+    const oauthState = searchParams.get("oauth");
+    if (!oauthState) return;
+    const oauthErr = searchParams.get("oauth_error");
+    if (oauthState === "connected") {
+      setFeedback({
+        ok: true,
+        message: "Upstream OAuth 2.1 authorization succeeded. Click Sync Tools to load tools.",
+      });
+      toast.success(
+        "OAuth connected",
+        "Upstream provider authorized successfully.",
+      );
+    } else if (oauthState === "error") {
+      const errMsg =
+        oauthErr === "upstream_denied"
+          ? "Upstream authorization was denied."
+          : oauthErr === "token_exchange_failed"
+            ? "Token exchange failed at the upstream OAuth server."
+            : "Upstream OAuth authorization failed.";
+      setFeedback({ ok: false, message: errMsg });
+      toast.error("OAuth failed", errMsg);
+    }
+    navigate(`/providers/${id}`, { replace: true });
+  }, [id, navigate, searchParams, toast]);
 
   useSSE({
     [SseEventType.PROVIDER_UPDATED]: () => {
@@ -210,6 +275,54 @@ export function ProviderDetailView() {
       );
     } finally {
       setUpdatingMode(false);
+    }
+  };
+
+  const handleAuthorizeOAuth = async () => {
+    if (!id) return;
+    setAuthorizingOAuth(true);
+    setFeedback(null);
+    try {
+      const res = await apiRequest<UpstreamOAuthAuthorizeResponse>(
+        `/providers/${id}/oauth/authorize`,
+        { method: "POST" },
+      );
+      window.location.assign(res.authorizeUrl);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Could not start upstream OAuth authorization";
+      setFeedback({ ok: false, message: msg });
+      toast.error("Authorization failed", msg);
+      setAuthorizingOAuth(false);
+    }
+  };
+
+  const handleDisconnectOAuth = async () => {
+    if (!id) return;
+    setDisconnectingOAuth(true);
+    setFeedback(null);
+    try {
+      const updated = await apiRequest<UpstreamProviderDetail>(
+        `/providers/${id}/oauth/disconnect`,
+        { method: "POST" },
+      );
+      setDetail(updated);
+      setFeedback({
+        ok: true,
+        message: "Stored upstream OAuth tokens cleared.",
+      });
+      toast.info("OAuth disconnected", "Stored OAuth tokens were cleared.");
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Could not disconnect upstream OAuth";
+      setFeedback({ ok: false, message: msg });
+      toast.error("Disconnect failed", msg);
+    } finally {
+      setDisconnectingOAuth(false);
     }
   };
 
@@ -671,6 +784,114 @@ export function ProviderDetailView() {
           </div>
         )}
       </Card>
+
+      {/* OAuth 2.1 Connection Card */}
+      {detail.oauth && (
+        <Card className="space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <KeyRound className="h-4 w-4 text-accent" />
+                <h2 className="text-sm font-semibold text-content-primary">
+                  Upstream OAuth 2.1 Authentication
+                </h2>
+                <Badge
+                  variant={getOAuthStatusBadge(detail.oauth.status).variant}
+                >
+                  {getOAuthStatusBadge(detail.oauth.status).label}
+                </Badge>
+                <Badge variant="outline">
+                  {detail.authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+                    ? "Authorization Code + PKCE"
+                    : "Client Credentials"}
+                </Badge>
+                {detail.oauth.dynamicClientRegistered && (
+                  <Badge variant="info">DCR</Badge>
+                )}
+              </div>
+              <p className="text-xs text-content-muted">
+                Access tokens and refresh tokens are encrypted at rest and
+                automatically refreshed before expiry.
+              </p>
+            </div>
+
+            {isAdmin && (
+              <div className="flex flex-wrap items-center gap-2">
+                {detail.authType === UpstreamAuthType.OAUTH2_AUTH_CODE && (
+                  <Button
+                    size="sm"
+                    isLoading={authorizingOAuth}
+                    onClick={() => void handleAuthorizeOAuth()}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>
+                      {detail.oauth.status === UpstreamOAuthStatus.CONNECTED
+                        ? "Reconnect"
+                        : "Authorize"}
+                    </span>
+                  </Button>
+                )}
+                {(detail.oauth.hasAccessToken ||
+                  detail.oauth.hasRefreshToken) && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={disconnectingOAuth}
+                    onClick={() => void handleDisconnectOAuth()}
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>Disconnect</span>
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-3">
+            <div className="rounded-xl border border-border-subtle bg-canvas px-3 py-2">
+              <div className="text-[11px] text-content-muted">Client ID</div>
+              <div className="mt-0.5 truncate font-mono text-content-primary">
+                {detail.oauth.clientId || "Auto-register on authorize (DCR)"}
+              </div>
+            </div>
+            <div className="rounded-xl border border-border-subtle bg-canvas px-3 py-2">
+              <div className="text-[11px] text-content-muted">Token Status</div>
+              <div className="mt-0.5 text-content-primary">
+                {detail.oauth.hasAccessToken
+                  ? formatTokenExpiry(detail.oauth.tokenExpiresAt)
+                  : "No active token"}
+              </div>
+              {detail.oauth.hasRefreshToken && (
+                <div className="text-[10px] text-content-muted">
+                  Refresh token stored
+                </div>
+              )}
+            </div>
+            <div className="rounded-xl border border-border-subtle bg-canvas px-3 py-2">
+              <div className="text-[11px] text-content-muted">
+                Issuer / Token Endpoint
+              </div>
+              <div className="mt-0.5 truncate font-mono text-content-primary">
+                {detail.oauth.tokenUrl ||
+                  detail.oauth.issuerUrl ||
+                  "Auto-discovered via RFC 9728/8414"}
+              </div>
+              {detail.oauth.scopes && (
+                <div className="truncate text-[10px] text-content-muted">
+                  Scopes: {detail.oauth.scopes}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {detail.oauth.lastError && (
+            <div className="flex items-start gap-2 rounded-xl border border-danger-border bg-danger-subtle px-3.5 py-2.5 text-xs text-danger">
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="break-words">{detail.oauth.lastError}</span>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Pending / Drifted Tools Review Banner */}
       {needsReviewCount > 0 && (

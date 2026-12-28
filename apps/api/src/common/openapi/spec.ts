@@ -103,6 +103,15 @@ export function buildOpenApiSpec() {
       "/api/v1/providers/{id}/tools/approve": {
         post: { summary: "Approve pending or drifted upstream tools", tags: ["Providers"] },
       },
+      "/api/v1/providers/{id}/oauth/authorize": {
+        post: { summary: "Start OAuth 2.1 authorization code + PKCE flow for an upstream provider", tags: ["Providers"] },
+      },
+      "/api/v1/providers/oauth/callback": {
+        get: { summary: "Handle browser redirect callback for upstream provider OAuth 2.1", tags: ["Providers"] },
+      },
+      "/api/v1/providers/{id}/oauth/disconnect": {
+        post: { summary: "Disconnect and clear stored OAuth 2.1 tokens for an upstream provider", tags: ["Providers"] },
+      },
       "/api/v1/tools/test": {
         post: { summary: "Invoke a built-in or upstream MCP tool through the policy and audit pipeline", tags: ["Tools"] },
       },

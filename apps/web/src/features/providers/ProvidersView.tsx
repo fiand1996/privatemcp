@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Clock,
   Edit3,
   Globe,
+  KeyRound,
   Plus,
   RefreshCw,
   Server,
@@ -24,12 +25,14 @@ import {
   SseEventType,
   ToolPrefixMode,
   UpstreamAuthType,
+  UpstreamOAuthStatus,
   UpstreamTransport,
   UserRole,
   type DashboardSummary,
   type McpModuleDescriptor,
   type ProvidersListResponse,
   type SyncProviderResult,
+  type UpstreamOAuthAuthorizeResponse,
   type UpstreamProviderRecord,
 } from "@repo/contracts";
 import { apiRequest } from "../../common/lib/api-client";
@@ -82,9 +85,35 @@ function parseEnvLines(text: string): Record<string, string> {
   return out;
 }
 
+function isOAuthAuthType(authType: UpstreamAuthType): boolean {
+  return (
+    authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS ||
+    authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+  );
+}
+
+function getOAuthBadgeMeta(status: UpstreamOAuthStatus): {
+  label: string;
+  variant: "success" | "warning" | "danger" | "default";
+} {
+  switch (status) {
+    case UpstreamOAuthStatus.CONNECTED:
+      return { label: "OAuth connected", variant: "success" };
+    case UpstreamOAuthStatus.PENDING_AUTHORIZATION:
+      return { label: "Auth required", variant: "warning" };
+    case UpstreamOAuthStatus.EXPIRED:
+      return { label: "OAuth expired", variant: "danger" };
+    case UpstreamOAuthStatus.ERROR:
+      return { label: "OAuth error", variant: "danger" };
+    default:
+      return { label: "OAuth not configured", variant: "default" };
+  }
+}
+
 export function ProvidersView() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const toast = useToast();
   const isAdmin = user?.role === UserRole.ADMIN;
 
@@ -97,6 +126,7 @@ export function ProvidersView() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [authorizingId, setAuthorizingId] = useState<string | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<
     Record<string, SyncProviderResult>
   >({});
@@ -123,6 +153,14 @@ export function ProvidersView() {
   const [authHeaderName, setAuthHeaderName] = useState("X-API-Key");
   const [authSecret, setAuthSecret] = useState("");
   const [customHeadersText, setCustomHeadersText] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthScopes, setOauthScopes] = useState("");
+  const [oauthAudience, setOauthAudience] = useState("");
+  const [oauthIssuerUrl, setOauthIssuerUrl] = useState("");
+  const [oauthAuthorizationUrl, setOauthAuthorizationUrl] = useState("");
+  const [oauthTokenUrl, setOauthTokenUrl] = useState("");
+  const [oauthRegistrationUrl, setOauthRegistrationUrl] = useState("");
   const [allowPrivateNetwork, setAllowPrivateNetwork] = useState(true);
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
@@ -158,6 +196,21 @@ export function ProvidersView() {
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    const oauthState = searchParams.get("oauth");
+    if (!oauthState) return;
+    const oauthErr = searchParams.get("oauth_error");
+    if (oauthState === "error") {
+      toast.error(
+        "OAuth authorization failed",
+        oauthErr === "invalid_state"
+          ? "Authorization state expired or was already used. Please try again."
+          : "Upstream OAuth authorization did not complete.",
+      );
+    }
+    navigate("/providers", { replace: true });
+  }, [navigate, searchParams, toast]);
+
   useSSE({
     [SseEventType.SERVER_STATUS_UPDATED]: () => void loadData(),
     [SseEventType.PROVIDER_UPDATED]: () => void loadData(),
@@ -175,6 +228,14 @@ export function ProvidersView() {
     setAuthHeaderName("X-API-Key");
     setAuthSecret("");
     setCustomHeadersText("");
+    setOauthClientId("");
+    setOauthClientSecret("");
+    setOauthScopes("");
+    setOauthAudience("");
+    setOauthIssuerUrl("");
+    setOauthAuthorizationUrl("");
+    setOauthTokenUrl("");
+    setOauthRegistrationUrl("");
     setAllowPrivateNetwork(true);
     setCommand("");
     setArgsText("");
@@ -200,6 +261,14 @@ export function ProvidersView() {
     setAuthHeaderName(prov.authHeaderName || "X-API-Key");
     setAuthSecret("");
     setCustomHeadersText("");
+    setOauthClientId(prov.oauth?.clientId ?? "");
+    setOauthClientSecret("");
+    setOauthScopes(prov.oauth?.scopes ?? "");
+    setOauthAudience(prov.oauth?.audience ?? "");
+    setOauthIssuerUrl(prov.oauth?.issuerUrl ?? "");
+    setOauthAuthorizationUrl(prov.oauth?.authorizationUrl ?? "");
+    setOauthTokenUrl(prov.oauth?.tokenUrl ?? "");
+    setOauthRegistrationUrl(prov.oauth?.registrationUrl ?? "");
     setAllowPrivateNetwork(prov.allowPrivateNetwork);
     setCommand(prov.command ?? "");
     setArgsText(prov.args.join("\n"));
@@ -242,6 +311,30 @@ export function ProvidersView() {
         .filter(Boolean);
       const parsedEnv = envText.trim() ? parseEnvLines(envText) : undefined;
       const timeoutNum = Number.parseInt(timeoutMs, 10) || 30000;
+      const isOAuth = !isStdio && isOAuthAuthType(authType);
+      const oauthPayload = isOAuth
+        ? {
+            clientId: oauthClientId.trim() || null,
+            ...(oauthClientSecret.trim()
+              ? { clientSecret: oauthClientSecret.trim() }
+              : {}),
+            scopes: oauthScopes.trim() || null,
+            audience:
+              authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS
+                ? oauthAudience.trim() || null
+                : null,
+            issuerUrl: oauthIssuerUrl.trim() || null,
+            tokenUrl: oauthTokenUrl.trim() || null,
+            authorizationUrl:
+              authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+                ? oauthAuthorizationUrl.trim() || null
+                : null,
+            registrationUrl:
+              authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+                ? oauthRegistrationUrl.trim() || null
+                : null,
+          }
+        : undefined;
 
       if (editing) {
         await apiRequest(`/providers/${editing.id}`, {
@@ -274,6 +367,7 @@ export function ProvidersView() {
                   ...(parsedCustomHeaders
                     ? { customHeaders: parsedCustomHeaders }
                     : {}),
+                  ...(oauthPayload ? { oauth: oauthPayload } : {}),
                   allowPrivateNetwork,
                 }),
           }),
@@ -311,6 +405,7 @@ export function ProvidersView() {
                   ...(parsedCustomHeaders
                     ? { customHeaders: parsedCustomHeaders }
                     : {}),
+                  ...(oauthPayload ? { oauth: oauthPayload } : {}),
                   allowPrivateNetwork,
                 }),
           }),
@@ -347,10 +442,12 @@ export function ProvidersView() {
         if (res.driftedTools.length > 0)
           extras.push(`${res.driftedTools.length} drifted`);
         const suffix = extras.length > 0 ? ` (${extras.join(", ")})` : "";
-        toast.success(
-          "Tools synced",
-          `Discovered ${res.discoveredCount} tool(s)${suffix} from ${prov.name} in ${res.latencyMs}ms.`,
-        );
+        const syncMsg = `Discovered ${res.discoveredCount} tool(s)${suffix} from ${prov.name} in ${res.latencyMs}ms.`;
+        if (res.driftedTools.length > 0) {
+          toast.warning("Tool drift detected", syncMsg);
+        } else {
+          toast.success("Tools synced", syncMsg);
+        }
       } else {
         toast.error("Sync failed", res.error || "Could not sync upstream tools");
       }
@@ -362,6 +459,25 @@ export function ProvidersView() {
       );
     } finally {
       setSyncingId(null);
+    }
+  };
+
+  const handleAuthorizeOAuth = async (prov: UpstreamProviderRecord) => {
+    setAuthorizingId(prov.id);
+    try {
+      const res = await apiRequest<UpstreamOAuthAuthorizeResponse>(
+        `/providers/${prov.id}/oauth/authorize`,
+        { method: "POST" },
+      );
+      window.location.assign(res.authorizeUrl);
+    } catch (err: unknown) {
+      toast.error(
+        "Authorization failed",
+        err instanceof Error
+          ? err.message
+          : "Could not start upstream OAuth flow",
+      );
+      setAuthorizingId(null);
     }
   };
 
@@ -623,6 +739,16 @@ export function ProvidersView() {
                             <Badge variant={prov.enabled ? "accent" : "default"}>
                               {prov.enabled ? "Enabled" : "Disabled"}
                             </Badge>
+                            {prov.oauth && (
+                              <Badge
+                                variant={
+                                  getOAuthBadgeMeta(prov.oauth.status).variant
+                                }
+                              >
+                                <KeyRound className="h-3 w-3" />
+                                {getOAuthBadgeMeta(prov.oauth.status).label}
+                              </Badge>
+                            )}
                             {!prov.autoEnableNewTools && (
                               <Badge variant="outline">Manual approval</Badge>
                             )}
@@ -738,6 +864,24 @@ export function ProvidersView() {
                         <SlidersHorizontal className="h-3.5 w-3.5" />
                         <span>Configure Tools</span>
                       </Button>
+
+                      {isAdmin &&
+                        prov.authType === UpstreamAuthType.OAUTH2_AUTH_CODE && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            isLoading={authorizingId === prov.id}
+                            onClick={() => void handleAuthorizeOAuth(prov)}
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>
+                              {prov.oauth?.status ===
+                              UpstreamOAuthStatus.CONNECTED
+                                ? "Reconnect"
+                                : "Authorize"}
+                            </span>
+                          </Button>
+                        )}
                     </div>
 
                     {isAdmin && (
@@ -929,6 +1073,12 @@ export function ProvidersView() {
                     <option value={UpstreamAuthType.CUSTOM_HEADERS}>
                       Custom Headers (JSON)
                     </option>
+                    <option value={UpstreamAuthType.OAUTH2_AUTH_CODE}>
+                      OAuth 2.1 (Authorization Code + PKCE)
+                    </option>
+                    <option value={UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS}>
+                      OAuth 2.1 (Client Credentials)
+                    </option>
                   </select>
                 </div>
 
@@ -971,6 +1121,127 @@ export function ProvidersView() {
                   onChange={(e) => setCustomHeadersText(e.target.value)}
                   placeholder='{"X-Tenant-Id": "team-a", "Authorization": "Token ..."}'
                 />
+              )}
+
+              {isOAuthAuthType(authType) && (
+                <div className="space-y-3 rounded-xl border border-border-subtle bg-surface p-3.5">
+                  <div className="text-xs font-medium text-content-primary">
+                    {authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+                      ? "OAuth 2.1 Authorization Code + PKCE"
+                      : "OAuth 2.1 Client Credentials"}
+                  </div>
+                  <p className="text-[11px] text-content-muted">
+                    {authType === UpstreamAuthType.OAUTH2_AUTH_CODE
+                      ? "Endpoints are auto-discovered via RFC 9728 / RFC 8414. Leave Client ID blank to use Dynamic Client Registration (DCR) when supported, then authorize from the provider page."
+                      : "Tokens are requested automatically from the discovered or configured Token URL and refreshed before expiry."}
+                  </p>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Input
+                      id="prov-oauth-client-id"
+                      name="oauthClientId"
+                      label={
+                        authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS
+                          ? "Client ID"
+                          : "Client ID (optional for DCR)"
+                      }
+                      value={oauthClientId}
+                      onChange={(e) => setOauthClientId(e.target.value)}
+                      placeholder={
+                        authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS
+                          ? "client_id"
+                          : "Leave blank for DCR"
+                      }
+                      required={
+                        authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS
+                      }
+                    />
+
+                    <Input
+                      id="prov-oauth-client-secret"
+                      name="oauthClientSecret"
+                      type="password"
+                      label={
+                        editing?.oauth?.hasClientSecret
+                          ? "Client Secret (leave blank to keep existing)"
+                          : "Client Secret (encrypted, optional for public PKCE)"
+                      }
+                      value={oauthClientSecret}
+                      onChange={(e) => setOauthClientSecret(e.target.value)}
+                      placeholder="Client secret..."
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Input
+                      id="prov-oauth-scopes"
+                      name="oauthScopes"
+                      label="Scopes (optional, space-separated)"
+                      value={oauthScopes}
+                      onChange={(e) => setOauthScopes(e.target.value)}
+                      placeholder="e.g. mcp:read mcp:write"
+                    />
+
+                    {authType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS && (
+                      <Input
+                        id="prov-oauth-audience"
+                        name="oauthAudience"
+                        label="Audience (optional)"
+                        value={oauthAudience}
+                        onChange={(e) => setOauthAudience(e.target.value)}
+                        placeholder="https://api.example.com"
+                      />
+                    )}
+                  </div>
+
+                  <details className="rounded-xl border border-border-subtle bg-canvas px-3 py-2 text-xs">
+                    <summary className="cursor-pointer font-medium text-content-secondary">
+                      Manual Endpoint Overrides (optional)
+                    </summary>
+                    <div className="mt-3 space-y-3 pb-1">
+                      <Input
+                        id="prov-oauth-issuer"
+                        name="oauthIssuerUrl"
+                        label="Issuer URL"
+                        value={oauthIssuerUrl}
+                        onChange={(e) => setOauthIssuerUrl(e.target.value)}
+                        placeholder="https://auth.example.com"
+                      />
+                      <Input
+                        id="prov-oauth-token-url"
+                        name="oauthTokenUrl"
+                        label="Token Endpoint URL"
+                        value={oauthTokenUrl}
+                        onChange={(e) => setOauthTokenUrl(e.target.value)}
+                        placeholder="https://auth.example.com/oauth/token"
+                      />
+                      {authType === UpstreamAuthType.OAUTH2_AUTH_CODE && (
+                        <>
+                          <Input
+                            id="prov-oauth-auth-url"
+                            name="oauthAuthorizationUrl"
+                            label="Authorization Endpoint URL"
+                            value={oauthAuthorizationUrl}
+                            onChange={(e) =>
+                              setOauthAuthorizationUrl(e.target.value)
+                            }
+                            placeholder="https://auth.example.com/oauth/authorize"
+                          />
+                          <Input
+                            id="prov-oauth-reg-url"
+                            name="oauthRegistrationUrl"
+                            label="Registration Endpoint URL (DCR)"
+                            value={oauthRegistrationUrl}
+                            onChange={(e) =>
+                              setOauthRegistrationUrl(e.target.value)
+                            }
+                            placeholder="https://auth.example.com/oauth/register"
+                          />
+                        </>
+                      )}
+                    </div>
+                  </details>
+                </div>
               )}
 
               <label className="flex items-center gap-2 text-xs text-content-secondary cursor-pointer pt-1">

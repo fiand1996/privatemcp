@@ -15,6 +15,7 @@ import { ServersService } from "./features/servers/service/servers.service.js";
 import { RevisionsService } from "./features/servers/service/revisions.service.js";
 import { OAuthService } from "./features/oauth/service/oauth.service.js";
 import { JobsService } from "./features/jobs/service/jobs.service.js";
+import { UpstreamOAuthService } from "./features/providers/service/upstream-oauth.service.js";
 import { stdioProviderPool } from "./features/providers/drivers/stdio-pool.driver.js";
 import { upstreamHttpPool } from "./features/providers/drivers/upstream-http.driver.js";
 import { closeSsrfDispatcher } from "./features/providers/drivers/ssrf.js";
@@ -41,9 +42,11 @@ async function bootstrap() {
 
   // 3. Prune expired OAuth artifacts & old file revision snapshots periodically
   OAuthService.pruneExpiredArtifacts();
+  UpstreamOAuthService.pruneExpiredStates();
   RevisionsService.pruneExpired();
   const pruneTimer = setInterval(() => {
     OAuthService.pruneExpiredArtifacts();
+    UpstreamOAuthService.pruneExpiredStates();
     RevisionsService.pruneExpired();
     checkpointDatabase("PASSIVE");
   }, 15 * 60 * 1000);

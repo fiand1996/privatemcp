@@ -8,6 +8,9 @@ import { ProvidersController } from "../controller/providers.controller.js";
 
 export const providersRouter = Router();
 
+// Browser redirect callback authenticated via single-use cryptographic state token
+providersRouter.get("/oauth/callback", ProvidersController.oauthCallback);
+
 providersRouter.use(requireDashboardAuth);
 providersRouter.get("/", ProvidersController.list);
 providersRouter.get("/:id", ProvidersController.getById);
@@ -40,4 +43,14 @@ providersRouter.post(
   "/:id/tools/approve",
   requireRole([UserRole.ADMIN]),
   ProvidersController.approveTools,
+);
+providersRouter.post(
+  "/:id/oauth/authorize",
+  requireRole([UserRole.ADMIN]),
+  ProvidersController.authorizeOAuth,
+);
+providersRouter.post(
+  "/:id/oauth/disconnect",
+  requireRole([UserRole.ADMIN]),
+  ProvidersController.disconnectOAuth,
 );
