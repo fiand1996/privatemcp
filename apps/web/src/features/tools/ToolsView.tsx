@@ -29,12 +29,14 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import type {
-  DashboardSummary,
-  McpModuleDescriptor,
-  McpToolDescriptor,
+import {
+  UserRole,
+  type DashboardSummary,
+  type McpModuleDescriptor,
+  type McpToolDescriptor,
 } from "@repo/contracts";
 import { apiRequest } from "../../common/lib/api-client";
+import { useAuth } from "../../context/AuthContext";
 import { useToast } from "../../common/context/ToastContext";
 import { Badge } from "../../common/components/ui/Badge";
 import { Button } from "../../common/components/ui/Button";
@@ -44,6 +46,10 @@ import { SearchInput } from "../../common/components/ui/SearchInput";
 import { PageHeader } from "../../common/components/ui/Section";
 import { Skeleton } from "../../common/components/ui/Skeleton";
 import { cn } from "../../common/lib/utils";
+import {
+  ToolPlaygroundModal,
+  type PlaygroundToolTarget,
+} from "./ToolPlaygroundModal";
 
 type FilterMode = "all" | "readonly" | "mutating";
 
@@ -93,7 +99,10 @@ function getToolIcon(name: string) {
 
 export function ToolsView() {
   const [searchParams] = useSearchParams();
+  const { user } = useAuth();
   const toast = useToast();
+  const canTest =
+    user?.role === UserRole.ADMIN || user?.role === UserRole.OPERATOR;
   const [modules, setModules] = useState<McpModuleDescriptor[]>([]);
   const [tools, setTools] = useState<McpToolDescriptor[]>([]);
   const [loading, setLoading] = useState(true);
@@ -104,6 +113,9 @@ export function ToolsView() {
   const [search, setSearch] = useState("");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const [copiedTool, setCopiedTool] = useState<string | null>(null);
+  const [testingTool, setTestingTool] = useState<PlaygroundToolTarget | null>(
+    null,
+  );
 
   useEffect(() => {
     apiRequest<DashboardSummary>("/dashboard/summary")
@@ -160,6 +172,21 @@ export function ToolsView() {
     setCopiedTool(tool.name);
     toast.success("Copied example call", `${tool.name} JSON copied.`);
     window.setTimeout(() => setCopiedTool(null), 1500);
+  };
+
+  const openPlayground = (tool: McpToolDescriptor) => {
+    setTestingTool({
+      moduleId: tool.moduleId,
+      moduleName: tool.moduleName,
+      toolName: tool.name,
+      title: tool.title,
+      description: tool.description,
+      requiredScope: tool.requiredScope,
+      readonlyAvailable: tool.readonlyAvailable,
+      risk: tool.risk,
+      parameters: tool.parameters,
+      exampleArgs: tool.exampleArgs,
+    });
   };
 
   return (
@@ -261,8 +288,9 @@ export function ToolsView() {
         <Card className="overflow-hidden p-0">
           <div className="divide-y divide-border-subtle">
             {filteredTools.map((tool) => {
+              const toolKey = `${tool.moduleId}:${tool.name}`;
               const Icon = getToolIcon(tool.name);
-              const isExpanded = expandedTool === tool.name;
+              const isExpanded = expandedTool === toolKey;
               const riskVariant =
                 tool.risk === "high"
                   ? "danger"
@@ -271,15 +299,15 @@ export function ToolsView() {
                     : "success";
 
               return (
-                <div key={tool.name}>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedTool(isExpanded ? null : tool.name)
-                    }
-                    className="flex w-full flex-wrap items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-hover cursor-pointer"
-                  >
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                <div key={toolKey}>
+                  <div className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-4 transition-colors hover:bg-surface-hover">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedTool(isExpanded ? null : toolKey)
+                      }
+                      className="flex min-w-0 flex-1 items-start gap-3 text-left cursor-pointer"
+                    >
                       <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border-subtle bg-canvas text-accent">
                         <Icon className="h-4 w-4" />
                       </div>
@@ -296,7 +324,7 @@ export function ToolsView() {
                           {tool.description}
                         </p>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       <Badge variant="default">
@@ -318,13 +346,37 @@ export function ToolsView() {
                         )}
                         {tool.risk}
                       </Badge>
-                      {isExpanded ? (
-                        <ChevronDown className="ml-1 h-4 w-4 text-content-muted" />
-                      ) : (
-                        <ChevronRight className="ml-1 h-4 w-4 text-content-muted" />
+                      {canTest && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => openPlayground(tool)}
+                          className="ml-1"
+                        >
+                          <Play className="h-3 w-3" />
+                          <span>Test</span>
+                        </Button>
                       )}
+                      <button
+                        type="button"
+                        aria-label={
+                          isExpanded
+                            ? `Collapse ${tool.name}`
+                            : `Expand ${tool.name}`
+                        }
+                        onClick={() =>
+                          setExpandedTool(isExpanded ? null : toolKey)
+                        }
+                        className="ml-0.5 rounded-lg p-1 text-content-muted transition-colors hover:bg-muted hover:text-content-primary cursor-pointer"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-4 w-4" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4" />
+                        )}
+                      </button>
                     </div>
-                  </button>
+                  </div>
 
                   {isExpanded && (
                     <div className="grid grid-cols-1 gap-4 border-t border-border-subtle bg-canvas/70 px-5 py-4 lg:grid-cols-5">
@@ -377,23 +429,35 @@ export function ToolsView() {
                           <span className="text-[11px] font-semibold uppercase tracking-wider text-content-muted">
                             Example Call
                           </span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => copyExample(tool)}
-                          >
-                            {copiedTool === tool.name ? (
-                              <>
-                                <Check className="h-3.5 w-3.5 text-success" />
-                                <span>Copied</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3.5 w-3.5" />
-                                <span>Copy JSON</span>
-                              </>
+                          <div className="flex items-center gap-1">
+                            {canTest && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => openPlayground(tool)}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                <span>Test Tool</span>
+                              </Button>
                             )}
-                          </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => copyExample(tool)}
+                            >
+                              {copiedTool === tool.name ? (
+                                <>
+                                  <Check className="h-3.5 w-3.5 text-success" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3.5 w-3.5" />
+                                  <span>Copy JSON</span>
+                                </>
+                              )}
+                            </Button>
+                          </div>
                         </div>
                         <pre className="overflow-x-auto rounded-xl border border-border-subtle bg-surface p-3.5 font-mono text-[11px] leading-relaxed text-content-secondary">
                           {JSON.stringify(
@@ -411,6 +475,11 @@ export function ToolsView() {
           </div>
         </Card>
       )}
+
+      <ToolPlaygroundModal
+        tool={testingTool}
+        onClose={() => setTestingTool(null)}
+      />
     </div>
   );
 }

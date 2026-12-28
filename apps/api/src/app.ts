@@ -41,6 +41,7 @@ import {
   metricsRouter,
 } from "./features/dashboard/router/dashboard.router.js";
 import { jobsRouter } from "./features/jobs/router/jobs.router.js";
+import { toolsRouter } from "./features/tools/router/tools.router.js";
 
 const app = express();
 
@@ -118,6 +119,7 @@ apiRouter.use("/events", eventsRouter);
 apiRouter.use("/dashboard", dashboardRouter);
 apiRouter.use("/metrics", metricsRouter);
 apiRouter.use("/jobs", jobsRouter);
+apiRouter.use("/tools", toolsRouter);
 
 app.use(CONFIG.API_PREFIX, apiRouter);
 

@@ -33,3 +33,28 @@ export interface McpModuleDescriptor {
   promptCount: number;
   readonlyToolCount: number;
 }
+
+export interface TestToolInput {
+  moduleId: string;
+  toolName: string;
+  arguments?: Record<string, unknown>;
+  readonly?: boolean;
+}
+
+export interface TestToolContentBlock {
+  type: string;
+  text?: string;
+  mimeType?: string;
+  [key: string]: unknown;
+}
+
+export interface TestToolResult {
+  ok: boolean;
+  moduleId: string;
+  toolName: string;
+  readonly: boolean;
+  isError: boolean;
+  durationMs: number;
+  content: TestToolContentBlock[];
+  structuredContent?: Record<string, unknown>;
+}

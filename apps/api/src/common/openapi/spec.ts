@@ -103,6 +103,9 @@ export function buildOpenApiSpec() {
       "/api/v1/providers/{id}/tools/approve": {
         post: { summary: "Approve pending or drifted upstream tools", tags: ["Providers"] },
       },
+      "/api/v1/tools/test": {
+        post: { summary: "Invoke a built-in or upstream MCP tool through the policy and audit pipeline", tags: ["Tools"] },
+      },
       "/api/v1/endpoints": {
         get: { summary: "List default, automatic provider, and custom MCP endpoints", tags: ["Endpoints"] },
         post: { summary: "Create a custom MCP endpoint", tags: ["Endpoints"] },

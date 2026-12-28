@@ -181,9 +181,10 @@ class BuiltInModuleProvider implements McpProvider {
               category: AuditCategory.TOOL_CALL,
               action: "tool.call",
               authType:
-                token.authType === McpAuthType.API_KEY
+                token.auditAuthType ??
+                (token.authType === McpAuthType.API_KEY
                   ? AuditAuthType.API_KEY
-                  : AuditAuthType.OAUTH,
+                  : AuditAuthType.OAUTH),
               userId: token.userId,
               userName: token.userName,
               clientId: token.clientId,
@@ -213,9 +214,10 @@ class BuiltInModuleProvider implements McpProvider {
               category: AuditCategory.TOOL_CALL,
               action: "tool.call",
               authType:
-                token.authType === McpAuthType.API_KEY
+                token.auditAuthType ??
+                (token.authType === McpAuthType.API_KEY
                   ? AuditAuthType.API_KEY
-                  : AuditAuthType.OAUTH,
+                  : AuditAuthType.OAUTH),
               userId: token.userId,
               userName: token.userName,
               clientId: token.clientId,
