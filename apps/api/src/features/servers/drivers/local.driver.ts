@@ -15,6 +15,7 @@ import type {
   FindFilesOptions,
   FindFilesResult,
   ReadFileOptions,
+  ResolvePathOptions,
   SearchFilesOptions,
   SearchFilesResult,
   SearchMatch,
@@ -31,6 +32,87 @@ const STRIPPED_ENV_KEYS = new Set([
 ]);
 
 const DEFAULT_IGNORED_DIRS = new Set([".git", "node_modules"]);
+const MAX_SYMLINK_DEPTH = 40;
+
+export async function resolveLocalCanonicalPath(
+  inputPath: string,
+  followFinalSymlink = true,
+  depth = 0,
+): Promise<string> {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error(
+      `Too many levels of symbolic links while resolving '${inputPath}'`,
+    );
+  }
+
+  let expanded = inputPath.trim();
+  if (!expanded) return "/";
+  if (expanded === "~") {
+    expanded = os.homedir();
+  } else if (expanded.startsWith("~/")) {
+    expanded = path.join(os.homedir(), expanded.slice(2));
+  }
+  const normalized = path.resolve(expanded);
+
+  if (!followFinalSymlink) {
+    const parent = path.dirname(normalized);
+    if (parent === normalized) {
+      return normalized;
+    }
+    const canonicalParent = await resolveLocalCanonicalPath(
+      parent,
+      true,
+      depth + 1,
+    );
+    return path.join(canonicalParent, path.basename(normalized));
+  }
+
+  try {
+    return await fs.realpath(normalized);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+
+  // Target does not exist or is a dangling symlink — check lstat first
+  try {
+    const stat = await fs.lstat(normalized);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(normalized);
+      let nextPath: string;
+      if (path.isAbsolute(linkTarget)) {
+        nextPath = linkTarget;
+      } else {
+        const parent = path.dirname(normalized);
+        const canonicalParent =
+          parent === normalized
+            ? normalized
+            : await resolveLocalCanonicalPath(parent, true, depth + 1);
+        nextPath = path.resolve(canonicalParent, linkTarget);
+      }
+      return resolveLocalCanonicalPath(nextPath, true, depth + 1);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+
+  // Non-existent leaf: resolve parent canonically and re-append leaf
+  const parent = path.dirname(normalized);
+  if (parent === normalized) {
+    return normalized;
+  }
+  const canonicalParent = await resolveLocalCanonicalPath(
+    parent,
+    true,
+    depth + 1,
+  );
+  return path.join(canonicalParent, path.basename(normalized));
+}
 
 function getSanitizedChildEnv(): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
@@ -124,6 +206,16 @@ function applyEditToContent(
 }
 
 export class LocalServerDriver implements ServerExecutor {
+  async resolveRealPath(
+    targetPath: string,
+    options?: ResolvePathOptions,
+  ): Promise<string> {
+    return resolveLocalCanonicalPath(
+      targetPath,
+      options?.followFinalSymlink ?? true,
+    );
+  }
+
   async exec(
     command: string,
     options?: { cwd?: string; timeoutMs?: number },

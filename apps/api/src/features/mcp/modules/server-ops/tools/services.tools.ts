@@ -298,7 +298,11 @@ export const serviceTools = [
         );
       }
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, project_dir);
+      const resolvedProjectDir = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        project_dir,
+      );
       const svcArg = service ? ` ${assertSafeContainer(service)}` : "";
 
       let cmd: string;
@@ -322,7 +326,7 @@ export const serviceTools = [
       }
 
       return executor.exec(cmd, {
-        cwd: project_dir,
+        cwd: resolvedProjectDir,
         timeoutMs: action === "pull" || action === "up" ? 180_000 : 60_000,
       });
     },

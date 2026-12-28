@@ -17,6 +17,7 @@ import type {
   FindFilesOptions,
   FindFilesResult,
   ReadFileOptions,
+  ResolvePathOptions,
   SearchFilesOptions,
   SearchFilesResult,
   SearchMatch,
@@ -37,6 +38,184 @@ export interface SshDriverConfig {
 
 function shellEscape(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+const MAX_SFTP_SYMLINK_DEPTH = 40;
+
+export interface SftpRealPathLike {
+  realpath(
+    path: string,
+    callback: (err: Error | undefined, absPath: string) => void,
+  ): void;
+  lstat(
+    path: string,
+    callback: (
+      err: Error | undefined,
+      stats: { isSymbolicLink(): boolean },
+    ) => void,
+  ): void;
+  readlink(
+    path: string,
+    callback: (err: Error | undefined, target: string) => void,
+  ): void;
+}
+
+function isSftpNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 2 || code === "ENOENT" || code === "ENOTDIR") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such file|not a directory/i.test(msg);
+}
+
+function sftpRealpath(sftp: SftpRealPathLike, p: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    sftp.realpath(p, (err, absPath) => {
+      if (err) reject(err);
+      else resolve(absPath);
+    });
+  });
+}
+
+function sftpLstat(
+  sftp: SftpRealPathLike,
+  p: string,
+): Promise<{ isSymbolicLink(): boolean }> {
+  return new Promise((resolve, reject) => {
+    sftp.lstat(p, (err, stats) => {
+      if (err) reject(err);
+      else resolve(stats);
+    });
+  });
+}
+
+function sftpReadlink(sftp: SftpRealPathLike, p: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    sftp.readlink(p, (err, target) => {
+      if (err) reject(err);
+      else resolve(target);
+    });
+  });
+}
+
+/**
+ * Resolves a remote POSIX path canonically over SFTP without invoking a remote
+ * shell. Follows existing and dangling symlinks when `followFinalSymlink` is
+ * true, or resolves only parent directories when false (for unlink/rename).
+ */
+export async function resolveSftpCanonicalPath(
+  sftp: SftpRealPathLike,
+  inputPath: string,
+  followFinalSymlink = true,
+  depth = 0,
+): Promise<string> {
+  if (depth > MAX_SFTP_SYMLINK_DEPTH) {
+    throw new Error(
+      `Too many levels of symbolic links while resolving '${inputPath}'`,
+    );
+  }
+
+  let expanded = inputPath.trim();
+  if (!expanded) return "/";
+  if (expanded === "~" || expanded.startsWith("~/")) {
+    const homeDir = await sftpRealpath(sftp, ".");
+    expanded =
+      expanded === "~"
+        ? homeDir
+        : path.posix.join(homeDir, expanded.slice(2));
+  } else if (!expanded.startsWith("/")) {
+    const homeDir = await sftpRealpath(sftp, ".");
+    expanded = path.posix.resolve(homeDir, expanded);
+  }
+
+  const rawNorm = path.posix.normalize(expanded);
+  const normalized =
+    rawNorm.length > 1 ? rawNorm.replace(/\/+$/, "") : rawNorm;
+
+  if (!followFinalSymlink) {
+    const parent = path.posix.dirname(normalized);
+    if (parent === normalized) {
+      return normalized;
+    }
+    const canonicalParent = await resolveSftpCanonicalPath(
+      sftp,
+      parent,
+      true,
+      depth + 1,
+    );
+    return path.posix.join(canonicalParent, path.posix.basename(normalized));
+  }
+
+  try {
+    const resolved = await sftpRealpath(sftp, normalized);
+    // Double-check lstat in case a non-standard SFTP server returns a lexical symlink
+    try {
+      const stat = await sftpLstat(sftp, resolved);
+      if (stat.isSymbolicLink()) {
+        const linkTarget = await sftpReadlink(sftp, resolved);
+        let nextPath: string;
+        if (linkTarget.startsWith("/")) {
+          nextPath = linkTarget;
+        } else {
+          const parent = path.posix.dirname(resolved);
+          const canonicalParent =
+            parent === resolved
+              ? resolved
+              : await resolveSftpCanonicalPath(sftp, parent, true, depth + 1);
+          nextPath = path.posix.resolve(canonicalParent, linkTarget);
+        }
+        return resolveSftpCanonicalPath(sftp, nextPath, true, depth + 1);
+      }
+    } catch (lstatErr) {
+      if (!isSftpNotFoundError(lstatErr)) {
+        throw lstatErr;
+      }
+    }
+    return resolved;
+  } catch (err) {
+    if (!isSftpNotFoundError(err)) {
+      throw err;
+    }
+  }
+
+  // Target does not exist or is a dangling symlink — check lstat first
+  try {
+    const stat = await sftpLstat(sftp, normalized);
+    if (stat.isSymbolicLink()) {
+      const linkTarget = await sftpReadlink(sftp, normalized);
+      let nextPath: string;
+      if (linkTarget.startsWith("/")) {
+        nextPath = linkTarget;
+      } else {
+        const parent = path.posix.dirname(normalized);
+        const canonicalParent =
+          parent === normalized
+            ? normalized
+            : await resolveSftpCanonicalPath(sftp, parent, true, depth + 1);
+        nextPath = path.posix.resolve(canonicalParent, linkTarget);
+      }
+      return resolveSftpCanonicalPath(sftp, nextPath, true, depth + 1);
+    }
+  } catch (err) {
+    if (!isSftpNotFoundError(err)) {
+      throw err;
+    }
+  }
+
+  // Non-existent leaf: resolve parent canonically and re-append leaf
+  const parent = path.posix.dirname(normalized);
+  if (parent === normalized) {
+    return normalized;
+  }
+  const canonicalParent = await resolveSftpCanonicalPath(
+    sftp,
+    parent,
+    true,
+    depth + 1,
+  );
+  return path.posix.join(canonicalParent, path.posix.basename(normalized));
 }
 
 /**
@@ -124,6 +303,35 @@ function applyEditToContent(
 
 export class SshServerDriver implements ServerExecutor {
   constructor(private readonly cfg: SshDriverConfig) {}
+
+  async resolveRealPath(
+    targetPath: string,
+    options?: ResolvePathOptions,
+  ): Promise<string> {
+    const client = await this.connect();
+    return new Promise((resolve, reject) => {
+      client.sftp((err, sftp) => {
+        if (err) {
+          client.end();
+          reject(err);
+          return;
+        }
+        void resolveSftpCanonicalPath(
+          sftp,
+          targetPath,
+          options?.followFinalSymlink ?? true,
+        )
+          .then((resolved) => {
+            client.end();
+            resolve(resolved);
+          })
+          .catch((resolveErr: unknown) => {
+            client.end();
+            reject(resolveErr);
+          });
+      });
+    });
+  }
 
   private connect(): Promise<SshClient> {
     return new Promise((resolve, reject) => {

@@ -17,6 +17,7 @@ import { OAuthService } from "./features/oauth/service/oauth.service.js";
 import { JobsService } from "./features/jobs/service/jobs.service.js";
 import { stdioProviderPool } from "./features/providers/drivers/stdio-pool.driver.js";
 import { upstreamHttpPool } from "./features/providers/drivers/upstream-http.driver.js";
+import { closeSsrfDispatcher } from "./features/providers/drivers/ssrf.js";
 
 const log = createScopedLogger("Bootstrap");
 
@@ -89,6 +90,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       closeHttp,
       stdioProviderPool.shutdownAll(),
       upstreamHttpPool.shutdownAll(),
+      closeSsrfDispatcher(),
     ]).finally(
       () => {
         checkpointAndCloseDatabase();

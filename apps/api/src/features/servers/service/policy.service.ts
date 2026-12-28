@@ -1,5 +1,9 @@
 import path from "node:path";
 import type { ServerRecord } from "@repo/contracts";
+import type {
+  ResolvePathOptions,
+  ServerExecutor,
+} from "../drivers/server-driver.interface.js";
 
 const BUILTIN_DESTRUCTIVE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   {
@@ -82,6 +86,30 @@ export class PolicyService {
         );
       }
     }
+  }
+
+  /**
+   * Validates both the lexical target path and its canonical symlink-resolved
+   * path against server guardrails, returning the resolved canonical path.
+   */
+  static async assertRealPathAllowed(
+    server: ServerRecord,
+    executor: Pick<ServerExecutor, "resolveRealPath">,
+    targetPath: string,
+    options?: ResolvePathOptions,
+  ): Promise<string> {
+    PolicyService.assertPathAllowed(server, targetPath);
+
+    if (
+      !server.guardrailsEnabled ||
+      (server.allowedPaths.length === 0 && server.blockedPaths.length === 0)
+    ) {
+      return targetPath;
+    }
+
+    const resolved = await executor.resolveRealPath(targetPath, options);
+    PolicyService.assertPathAllowed(server, resolved);
+    return resolved;
   }
 
   static assertCommandAllowed(server: ServerRecord, command: string): void {

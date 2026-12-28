@@ -1,10 +1,16 @@
 import crypto from "node:crypto";
-import dns from "node:dns/promises";
-import net from "node:net";
 import jwt, { type Algorithm } from "jsonwebtoken";
 import { CONFIG } from "../../../common/config/index.js";
 import { AppError } from "../../../common/errors/index.js";
+import {
+  assertSafePublicHttpsUrl,
+  assertSafePublicHttpsUrlSyntax,
+  isPrivateOrReservedIp,
+  ssrfSafeFetch,
+} from "../../providers/drivers/ssrf.js";
 import { isValidOAuthRedirectUri } from "../dto/oauth.dto.js";
+
+export { assertSafePublicHttpsUrl, isPrivateOrReservedIp };
 
 export interface JsonWebKeySet {
   keys: Array<Record<string, unknown>>;
@@ -100,166 +106,13 @@ export function isCimdClientId(clientId: string): boolean {
   }
 }
 
-export function isPrivateOrReservedIp(rawIp: string): boolean {
-  const trimmed = rawIp.trim();
-  const ip =
-    trimmed.startsWith("[") && trimmed.endsWith("]")
-      ? trimmed.slice(1, -1)
-      : trimmed;
-
-  if (net.isIPv4(ip)) {
-    const [a, b, c] = ip.split(".").map((n) => Number.parseInt(n, 10));
-    if (a === 0) return true;
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 0 && c === 0) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
-
-  if (net.isIPv6(ip)) {
-    const lower = ip.toLowerCase();
-    if (lower === "::1" || lower === "::") return true;
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-    if (lower.startsWith("ff")) return true;
-    if (
-      lower.startsWith("fe8") ||
-      lower.startsWith("fe9") ||
-      lower.startsWith("fea") ||
-      lower.startsWith("feb")
-    ) {
-      return true;
-    }
-    // NAT64 well-known prefix (64:ff9b::/96), 6to4 (2002::/16), Teredo (2001:0::/32)
-    if (
-      lower.startsWith("64:ff9b:") ||
-      lower.startsWith("2002:") ||
-      lower.startsWith("2001:0:") ||
-      lower.startsWith("2001:0000:") ||
-      lower.startsWith("2001::")
-    ) {
-      return true;
-    }
-    if (lower.startsWith("::ffff:")) {
-      const rest = lower.slice(7);
-      if (net.isIPv4(rest)) {
-        return isPrivateOrReservedIp(rest);
-      }
-      // Handle Node URL normalized hex IPv4-mapped IPv6 (e.g. ::ffff:7f00:1)
-      const hexParts = rest.split(":");
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16);
-        const lo = Number.parseInt(hexParts[1]!, 16);
-        if (
-          Number.isFinite(hi) &&
-          Number.isFinite(lo) &&
-          hi >= 0 &&
-          hi <= 0xffff &&
-          lo >= 0 &&
-          lo <= 0xffff
-        ) {
-          const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isPrivateOrReservedIp(ipv4);
-        }
-      }
-      return true;
-    }
-    return false;
-  }
-
-  return true;
-}
-
-export async function assertSafePublicHttpsUrl(rawUrl: string): Promise<URL> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new AppError("Invalid HTTPS URL", 400, "INVALID_CLIENT");
-  }
-
-  if (parsed.protocol !== "https:") {
-    throw new AppError("CIMD/JWKS URL must use https://", 400, "INVALID_CLIENT");
-  }
-  if (parsed.username || parsed.password || parsed.hash) {
-    throw new AppError(
-      "CIMD/JWKS URL must not contain credentials or fragment",
-      400,
-      "INVALID_CLIENT",
-    );
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
-  ) {
-    throw new AppError(
-      "CIMD/JWKS hostname is blocked by SSRF protection",
-      400,
-      "INVALID_CLIENT",
-    );
-  }
-
-  const unbracketed =
-    host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (net.isIP(unbracketed)) {
-    if (isPrivateOrReservedIp(unbracketed)) {
-      throw new AppError(
-        "CIMD/JWKS IP is blocked by SSRF protection",
-        400,
-        "INVALID_CLIENT",
-      );
-    }
-    return parsed;
-  }
-
-  let addresses: Array<{ address: string }>;
-  try {
-    addresses = await dns.lookup(unbracketed, { all: true });
-  } catch {
-    throw new AppError(
-      `Failed to resolve CIMD/JWKS host '${host}'`,
-      400,
-      "INVALID_CLIENT",
-    );
-  }
-
-  if (addresses.length === 0) {
-    throw new AppError(
-      "CIMD/JWKS host resolved to no addresses",
-      400,
-      "INVALID_CLIENT",
-    );
-  }
-
-  for (const addr of addresses) {
-    if (isPrivateOrReservedIp(addr.address)) {
-      throw new AppError(
-        "CIMD/JWKS host resolves to a private/reserved IP (blocked by SSRF protection)",
-        400,
-        "INVALID_CLIENT",
-      );
-    }
-  }
-
-  return parsed;
-}
-
 async function fetchJsonWithSsrfGuard(rawUrl: string, label: string): Promise<unknown> {
-  const safeUrl = await assertSafePublicHttpsUrl(rawUrl);
+  const safeUrl = assertSafePublicHttpsUrlSyntax(rawUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CIMD_TIMEOUT_MS);
 
   try {
-    const res = await fetch(safeUrl.toString(), {
+    const res = await ssrfSafeFetch(safeUrl.toString(), {
       method: "GET",
       redirect: "error",
       headers: {

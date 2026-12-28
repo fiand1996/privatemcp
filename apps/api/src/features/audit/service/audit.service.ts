@@ -50,7 +50,7 @@ export function redactSensitiveValue(value: unknown, depth = 0): unknown {
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_RE.test(k)) {
+      if (SENSITIVE_KEY_RE.test(k) && typeof v !== "boolean") {
         out[k] = "[REDACTED]";
       } else {
         out[k] = redactSensitiveValue(v, depth + 1);
