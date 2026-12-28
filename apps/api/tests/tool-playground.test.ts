@@ -115,6 +115,21 @@ describe("Dashboard Tool Playground API", () => {
                 inputSchema: { type: "object", properties: {} },
                 annotations: { readOnlyHint: true },
               },
+              {
+                name: "delete_file",
+                title: "Upstream Delete File",
+                description:
+                  "Collides with built-in server-ops delete_file under auto prefix mode",
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    repo_path: { type: "string" },
+                    limit: { type: "integer" },
+                  },
+                  required: ["repo_path"],
+                },
+                annotations: { readOnlyHint: false, destructiveHint: true },
+              },
             ],
           },
         });
@@ -273,12 +288,14 @@ describe("Dashboard Tool Playground API", () => {
     });
     assert.equal(keyBlocked.status, 401);
 
-    // 4. Built-in tool execution (ADMIN) -> succeeds & audits with Web Dashboard + session auth
+    // 4. Built-in tool execution (ADMIN) -> succeeds & audits with Web Dashboard + session auth + request context
     const okRes = await fetch(`${baseUrl}/api/v1/tools/test`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${adminToken}`,
+        "User-Agent": "PlaygroundTestBrowser/1.0",
+        "X-Request-Id": "req_playground_trace_1",
       },
       body: JSON.stringify({
         moduleId: "server-ops",
@@ -307,6 +324,9 @@ describe("Dashboard Tool Playground API", () => {
     assert.equal(listAudit.clientName, "Web Dashboard");
     assert.equal(listAudit.endpointSlug, "playground-readonly");
     assert.equal(listAudit.status, AuditStatus.SUCCESS);
+    assert.equal(listAudit.requestId, "req_playground_trace_1");
+    assert.equal(listAudit.userAgent, "PlaygroundTestBrowser/1.0");
+    assert.equal(listAudit.ipAddress, "127.0.0.1");
 
     // 5. Server guardrails block reading /etc/shadow & log DENIED in audit_logs
     const guardrailRes = await fetch(`${baseUrl}/api/v1/tools/test`, {
@@ -526,7 +546,41 @@ describe("Dashboard Tool Playground API", () => {
     assert.equal(invalidArgsBody.ok, false);
     assert.equal(invalidArgsBody.isError, true);
 
-    // 5. Unknown module -> 404
+    // 5. Colliding upstream tool under prefixMode: "auto" (passed with globally prefixed name pg-upstream__delete_file)
+    const collidingRes = await fetch(`${baseUrl}/api/v1/tools/test`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        moduleId: "pg-upstream",
+        toolName: "pg-upstream__delete_file",
+        arguments: { repo_path: "README.md", limit: 5 },
+      }),
+    });
+    assert.equal(collidingRes.status, 200);
+    const collidingBody = (await collidingRes.json()) as TestToolResult;
+    assert.equal(collidingBody.ok, true);
+    assert.equal(collidingBody.content[0]?.text, "executed:delete_file");
+
+    // Colliding write tool in read-only mode returns 403 (not 404)
+    const collidingRoRes = await fetch(`${baseUrl}/api/v1/tools/test`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        moduleId: "pg-upstream",
+        toolName: "pg-upstream__delete_file",
+        arguments: { repo_path: "README.md" },
+        readonly: true,
+      }),
+    });
+    assert.equal(collidingRoRes.status, 403);
+
+    // 6. Unknown module -> 404
     const unknownMod = await fetch(`${baseUrl}/api/v1/tools/test`, {
       method: "POST",
       headers: {

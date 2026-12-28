@@ -14,8 +14,41 @@ import { CONFIG } from "../../../common/config/index.js";
 import { ForbiddenError, NotFoundError } from "../../../common/errors/index.js";
 import { McpService } from "../../mcp/service/mcp.service.js";
 import type { VerifiedMcpToken } from "../../oauth/service/oauth.service.js";
+import { ProvidersService } from "../../providers/service/providers.service.js";
 import { ServersService } from "../../servers/service/servers.service.js";
 import type { TestToolDto } from "../dto/tools.dto.js";
+
+function resolvePrefixToken(moduleId: string): string | null {
+  const provider = ProvidersService.list().find((p) => p.slug === moduleId);
+  if (!provider) return null;
+  const sanitizedPrefix = provider.toolPrefix.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `${sanitizedPrefix}__`;
+}
+
+function resolveMountedToolName(
+  requestedName: string,
+  mountedNames: Set<string>,
+  prefixToken: string | null,
+): string | null {
+  if (mountedNames.has(requestedName)) {
+    return requestedName;
+  }
+  if (!prefixToken) {
+    return null;
+  }
+  if (requestedName.startsWith(prefixToken)) {
+    const stripped = requestedName.slice(prefixToken.length);
+    if (mountedNames.has(stripped)) {
+      return stripped;
+    }
+  } else {
+    const prefixed = `${prefixToken}${requestedName}`;
+    if (mountedNames.has(prefixed)) {
+      return prefixed;
+    }
+  }
+  return null;
+}
 
 function scopesForPlaygroundUser(
   role: UserRole,
@@ -85,11 +118,23 @@ export class ToolsPlaygroundService {
     try {
       const listed = await client.listTools();
       const mountedNames = new Set((listed.tools ?? []).map((t) => t.name));
+      const prefixToken = resolvePrefixToken(input.moduleId);
+      const resolvedToolName = resolveMountedToolName(
+        input.toolName,
+        mountedNames,
+        prefixToken,
+      );
 
-      if (!mountedNames.has(input.toolName)) {
+      if (!resolvedToolName) {
         if (input.readonly) {
           const fullCatalog = McpService.getToolCatalog([input.moduleId]);
-          const fullMatch = fullCatalog.find((t) => t.name === input.toolName);
+          const fullMatch = fullCatalog.find(
+            (t) =>
+              t.name === input.toolName ||
+              (prefixToken !== null &&
+                (input.toolName === `${prefixToken}${t.name}` ||
+                  t.name === `${prefixToken}${input.toolName}`)),
+          );
           if (fullMatch && !fullMatch.readonlyAvailable) {
             throw new ForbiddenError(
               `Tool '${input.toolName}' is not permitted in read-only mode`,
@@ -104,7 +149,7 @@ export class ToolsPlaygroundService {
       const started = Date.now();
       try {
         const res = await client.callTool({
-          name: input.toolName,
+          name: resolvedToolName,
           arguments: input.arguments,
         });
         const durationMs = Date.now() - started;
@@ -133,7 +178,7 @@ export class ToolsPlaygroundService {
         return {
           ok: !isError,
           moduleId: input.moduleId,
-          toolName: input.toolName,
+          toolName: resolvedToolName,
           readonly: input.readonly,
           isError,
           durationMs,
@@ -145,7 +190,7 @@ export class ToolsPlaygroundService {
           return {
             ok: false,
             moduleId: input.moduleId,
-            toolName: input.toolName,
+            toolName: resolvedToolName,
             readonly: input.readonly,
             isError: true,
             durationMs: Date.now() - started,

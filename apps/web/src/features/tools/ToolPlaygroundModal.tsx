@@ -65,6 +65,10 @@ function parseQuotedEnumOptions(paramType: string): string[] | null {
   return values;
 }
 
+function isNumericParamType(paramType: string): boolean {
+  return paramType === "number" || paramType === "integer";
+}
+
 function isComplexParamType(paramType: string): boolean {
   return (
     paramType === "object" ||
@@ -80,7 +84,7 @@ function parseDefaultValue(param: McpToolParameter): unknown {
   if (param.type === "boolean") {
     return raw === "true";
   }
-  if (param.type === "number") {
+  if (isNumericParamType(param.type)) {
     const num = Number(raw);
     return Number.isFinite(num) ? num : undefined;
   }
@@ -139,7 +143,7 @@ function buildInitialArgs(
         out[param.name] = enumOpts[0];
       } else if (param.type === "boolean") {
         out[param.name] = false;
-      } else if (param.type === "number") {
+      } else if (isNumericParamType(param.type)) {
         out[param.name] = 0;
       } else if (param.type === "array" || param.type.endsWith("[]")) {
         out[param.name] = [];
@@ -201,8 +205,12 @@ function formValuesToArgs(
     const str = typeof raw === "string" ? raw : "";
     if (str.trim() === "") {
       if (param.required) {
-        if (param.type === "number") {
-          throw new Error(`Parameter '${param.name}' requires a valid number`);
+        if (isNumericParamType(param.type)) {
+          throw new Error(
+            param.type === "integer"
+              ? `Parameter '${param.name}' requires a valid integer`
+              : `Parameter '${param.name}' requires a valid number`,
+          );
         }
         if (isComplexParamType(param.type)) {
           throw new Error(`Parameter '${param.name}' requires valid JSON`);
@@ -212,10 +220,13 @@ function formValuesToArgs(
       continue;
     }
 
-    if (param.type === "number") {
+    if (isNumericParamType(param.type)) {
       const parsedNum = Number(str);
       if (!Number.isFinite(parsedNum)) {
         throw new Error(`Parameter '${param.name}' must be a valid number`);
+      }
+      if (param.type === "integer" && !Number.isInteger(parsedNum)) {
+        throw new Error(`Parameter '${param.name}' must be a whole integer`);
       }
       out[param.name] = parsedNum;
       continue;
@@ -644,7 +655,14 @@ export function ToolPlaygroundModal({
                     <input
                       id={`pg-param-${param.name}`}
                       name={param.name}
-                      type={param.type === "number" ? "number" : "text"}
+                      type={isNumericParamType(param.type) ? "number" : "text"}
+                      step={
+                        param.type === "integer"
+                          ? 1
+                          : param.type === "number"
+                            ? "any"
+                            : undefined
+                      }
                       value={strVal}
                       onChange={(e) =>
                         setFormValues((prev) => ({
