@@ -100,6 +100,9 @@ export function buildOpenApiSpec() {
       "/api/v1/providers/{id}/tools": {
         patch: { summary: "Update per-tool enable, scope, and read-only policies", tags: ["Providers"] },
       },
+      "/api/v1/providers/{id}/tools/approve": {
+        post: { summary: "Approve pending or drifted upstream tools", tags: ["Providers"] },
+      },
       "/api/v1/endpoints": {
         get: { summary: "List default, automatic provider, and custom MCP endpoints", tags: ["Endpoints"] },
         post: { summary: "Create a custom MCP endpoint", tags: ["Endpoints"] },

@@ -2,16 +2,33 @@ import type {
   McpProviderKind,
   McpScope,
   ProviderStatus,
+  ToolDriftChangeKind,
   ToolPrefixMode,
   UpstreamAuthType,
+  UpstreamToolReviewStatus,
   UpstreamTransport,
 } from "./enums.js";
 import type { McpModuleDescriptor, McpToolParameter } from "./mcp.js";
+
+export interface UpstreamToolDriftInfo {
+  previousFingerprint: string;
+  currentFingerprint: string;
+  changedFields: ToolDriftChangeKind[];
+  detectedAt: number;
+  previousTitle?: string;
+  previousDescription?: string;
+  previousAnnotations?: DiscoveredUpstreamTool["annotations"];
+  previousInputSchema?: Record<string, unknown>;
+}
 
 export interface UpstreamToolPolicy {
   enabled: boolean;
   requiredScope: McpScope;
   readonlyAllowed: boolean;
+  reviewStatus?: UpstreamToolReviewStatus;
+  approvedFingerprint?: string;
+  approvedAt?: number;
+  drift?: UpstreamToolDriftInfo | null;
 }
 
 export interface DiscoveredUpstreamTool {
@@ -33,8 +50,13 @@ export interface UpstreamProviderToolItem {
   title: string;
   description: string;
   parameters: McpToolParameter[];
+  inputSchema: Record<string, unknown>;
+  annotations?: DiscoveredUpstreamTool["annotations"];
   readOnlyHint: boolean;
   destructiveHint: boolean;
+  fingerprint: string;
+  reviewStatus: UpstreamToolReviewStatus;
+  drift: UpstreamToolDriftInfo | null;
   policy: UpstreamToolPolicy;
 }
 
@@ -59,12 +81,15 @@ export interface UpstreamProviderRecord {
   idleTimeoutMs: number;
   prefixMode: ToolPrefixMode;
   toolPrefix: string;
+  autoEnableNewTools: boolean;
   status: ProviderStatus;
   lastError: string | null;
   lastSyncedAt: number | null;
   toolCount: number;
   enabledToolCount: number;
   readonlyToolCount: number;
+  pendingToolCount: number;
+  driftedToolCount: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -100,6 +125,7 @@ export interface CreateUpstreamProviderInput {
   idleTimeoutMs?: number;
   prefixMode?: ToolPrefixMode;
   toolPrefix?: string;
+  autoEnableNewTools?: boolean;
 }
 
 export interface UpdateUpstreamProviderInput {
@@ -123,16 +149,32 @@ export interface UpdateUpstreamProviderInput {
   idleTimeoutMs?: number;
   prefixMode?: ToolPrefixMode;
   toolPrefix?: string;
+  autoEnableNewTools?: boolean;
 }
 
 export interface UpdateProviderToolPoliciesInput {
   policies: Record<string, UpstreamToolPolicy>;
 }
 
+export interface ApproveProviderToolsInput {
+  toolNames?: string[];
+  approveAll?: boolean;
+  enable?: boolean;
+}
+
+export interface SyncProviderToolDriftSummary {
+  toolName: string;
+  changedFields: ToolDriftChangeKind[];
+  paused: boolean;
+}
+
 export interface SyncProviderResult {
   ok: boolean;
   provider: UpstreamProviderDetail;
   discoveredCount: number;
+  newToolCount: number;
+  driftedTools: SyncProviderToolDriftSummary[];
+  removedToolCount: number;
   latencyMs: number;
   error?: string;
 }

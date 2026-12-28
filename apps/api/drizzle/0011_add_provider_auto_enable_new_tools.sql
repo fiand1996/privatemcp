@@ -1,0 +1,1 @@
+ALTER TABLE `mcp_providers` ADD `auto_enable_new_tools` integer DEFAULT true NOT NULL;
