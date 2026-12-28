@@ -7,6 +7,7 @@ import {
   UpstreamTransport,
   type DiscoveredUpstreamTool,
 } from "@repo/contracts";
+import { CONFIG } from "../../../common/config/index.js";
 import { AppError } from "../../../common/errors/index.js";
 import { assertSafeUpstreamUrl } from "./ssrf.js";
 
@@ -105,7 +106,7 @@ async function withUpstreamHttpClient<T>(
   );
 
   const client = new Client(
-    { name: "privatemcp-gateway", version: "0.2.0" },
+    { name: "privatemcp-gateway", version: CONFIG.APP_VERSION },
     { capabilities: {} },
   );
 

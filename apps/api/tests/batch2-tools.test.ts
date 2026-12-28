@@ -6,8 +6,13 @@ import { JobStatus } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
+process.env.APP_VERSION = "1.2.3-test";
 
+const { CONFIG } = await import("../src/common/config/index.js");
 const { runMigrations } = await import("../src/common/db/index.js");
+const { JobsService } = await import(
+  "../src/features/jobs/service/jobs.service.js"
+);
 const { ServersService } = await import(
   "../src/features/servers/service/servers.service.js"
 );
@@ -198,5 +203,61 @@ describe("Batch 2 Async Jobs, Systemd & Docker MCP Tools", () => {
     });
     assert.equal(badContainer.result?.isError, true);
     assert.match(badContainer.result.content[0].text, /Invalid Docker container/);
+  });
+
+  it("cancels all running async jobs via JobsService.cancelAllRunning() and exposes unified CONFIG.APP_VERSION", async () => {
+    const start1 = await mcpCall("/mcp", "tools/call", {
+      name: "exec_async",
+      arguments: { server_id: "srv_local", command: "sleep 30" },
+    }, 30);
+    const start2 = await mcpCall("/mcp", "tools/call", {
+      name: "exec_async",
+      arguments: { server_id: "srv_local", command: "sleep 30" },
+    }, 31);
+    const job1 = JSON.parse(start1.result.content[0].text) as { id: string };
+    const job2 = JSON.parse(start2.result.content[0].text) as { id: string };
+
+    const cancelledCount = JobsService.cancelAllRunning();
+    assert.ok(cancelledCount >= 2);
+    assert.equal(JobsService.cancelAllRunning(), 0);
+
+    for (const id of [job1.id, job2.id]) {
+      const statusOut = await mcpCall("/mcp", "tools/call", {
+        name: "get_job_status",
+        arguments: { job_id: id },
+      }, 32);
+      const detail = JSON.parse(statusOut.result.content[0].text) as {
+        status: JobStatus;
+        errorMessage: string | null;
+      };
+      assert.equal(detail.status, JobStatus.CANCELLED);
+      assert.match(detail.errorMessage ?? "", /shutdown/i);
+    }
+
+    assert.equal(CONFIG.APP_VERSION, "1.2.3-test");
+
+    const ready = (await (
+      await fetch(`${baseUrl}/api/v1/health/ready`)
+    ).json()) as { version: string };
+    assert.equal(ready.version, "1.2.3-test");
+
+    const metrics = (await (
+      await fetch(`${baseUrl}/api/v1/metrics/summary`, {
+        headers: { Authorization: `Bearer ${dashToken}` },
+      })
+    ).json()) as { version: string };
+    assert.equal(metrics.version, "1.2.3-test");
+
+    const openapi = (await (
+      await fetch(`${baseUrl}/api/openapi.json`)
+    ).json()) as { info: { version: string } };
+    assert.equal(openapi.info.version, "1.2.3-test");
+
+    const initOut = await mcpCall("/mcp", "initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "version-test", version: "1.0.0" },
+    }, 33);
+    assert.equal(initOut.result?.serverInfo?.version, "1.2.3-test");
   });
 });

@@ -14,6 +14,7 @@ import { AuthService } from "./features/auth/service/auth.service.js";
 import { ServersService } from "./features/servers/service/servers.service.js";
 import { RevisionsService } from "./features/servers/service/revisions.service.js";
 import { OAuthService } from "./features/oauth/service/oauth.service.js";
+import { JobsService } from "./features/jobs/service/jobs.service.js";
 import { stdioProviderPool } from "./features/providers/drivers/stdio-pool.driver.js";
 
 const log = createScopedLogger("Bootstrap");
@@ -71,6 +72,11 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info({ signal }, "Shutting down PrivateMCP...");
+
+    const cancelledJobs = JobsService.cancelAllRunning();
+    if (cancelledJobs > 0) {
+      log.info({ cancelledJobs }, "Cancelled running async jobs for shutdown");
+    }
 
     const closeHttp = new Promise<void>((resolve) => {
       if (!activeServer) return resolve();

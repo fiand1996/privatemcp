@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 function loadLocalEnvFile(): void {
@@ -26,6 +26,37 @@ function loadLocalEnvFile(): void {
 }
 
 loadLocalEnvFile();
+
+function resolveAppVersion(): string {
+  const envVersion = (process.env.APP_VERSION || "").trim();
+  if (envVersion) return envVersion;
+
+  const candidates = [
+    resolve(import.meta.dirname, "../../../package.json"),
+    resolve(import.meta.dirname, "../../../../package.json"),
+  ];
+
+  for (const pkgPath of candidates) {
+    if (!existsSync(pkgPath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        name?: string;
+        version?: string;
+      };
+      if (
+        parsed.name === "api" &&
+        typeof parsed.version === "string" &&
+        parsed.version.trim()
+      ) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return "0.1.0";
+}
 
 function parseBool(value: string | undefined, defaultValue: boolean): boolean {
   if (value === undefined) return defaultValue;
@@ -71,6 +102,7 @@ const INSECURE_PLACEHOLDERS = new Set([
 ]);
 
 export const CONFIG = {
+  APP_VERSION: resolveAppVersion(),
   NODE_ENV,
   IS_PROD,
   PORT,
