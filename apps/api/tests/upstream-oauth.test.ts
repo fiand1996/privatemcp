@@ -50,6 +50,7 @@ let tokenSeq = 0;
 let ccDelayMs = 0;
 let ccExpiresInSec = 3600;
 let authCodeExpiresInSec = 3600;
+let omitNextAuthCodeRefreshToken = false;
 
 const registeredClients = new Map<
   string,
@@ -264,19 +265,25 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
 
         tokenSeq += 1;
         const accessToken = `up_ac_at_${tokenSeq}_secret`;
-        const refreshToken = `up_ac_rt_${tokenSeq}_secret`;
+        const includeRefresh = !omitNextAuthCodeRefreshToken;
+        omitNextAuthCodeRefreshToken = false;
+        const refreshToken = includeRefresh
+          ? `up_ac_rt_${tokenSeq}_secret`
+          : undefined;
         activeAccessTokens.set(accessToken, {
           label: `ac#${tokenSeq}`,
           scope: codeEntry.scope,
         });
-        activeRefreshTokens.set(refreshToken, {
-          clientId,
-          scope: codeEntry.scope,
-        });
+        if (refreshToken) {
+          activeRefreshTokens.set(refreshToken, {
+            clientId,
+            scope: codeEntry.scope,
+          });
+        }
 
         res.json({
           access_token: accessToken,
-          refresh_token: refreshToken,
+          ...(refreshToken ? { refresh_token: refreshToken } : {}),
           token_type: "Bearer",
           expires_in: authCodeExpiresInSec,
           scope: codeEntry.scope,
@@ -762,7 +769,64 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
     assert.match(secondLabel ?? "", /^token:ac#/);
     assert.notEqual(secondLabel, firstLabel);
 
-    // 8. Revoke BOTH access token and refresh token -> invalid_grant marks EXPIRED & logs provider.oauth.expired
+    // 8. Re-authorizing with a grant that omits refresh_token MUST replace (clear) prior refresh_token
+    const reAuthNoRtStart = (await (
+      await fetch(`${baseUrl}/api/v1/providers/${prov.id}/oauth/authorize`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as UpstreamOAuthAuthorizeResponse;
+    const reAuthNoRtUrl = new URL(reAuthNoRtStart.authorizeUrl);
+    const reAuthCode = "mock_auth_code_no_rt";
+    activeCodes.set(reAuthCode, {
+      clientId: reAuthNoRtUrl.searchParams.get("client_id")!,
+      redirectUri: reAuthNoRtUrl.searchParams.get("redirect_uri")!,
+      codeChallenge: reAuthNoRtUrl.searchParams.get("code_challenge")!,
+      resource: reAuthNoRtUrl.searchParams.get("resource")!,
+      scope: "mcp:read",
+    });
+    omitNextAuthCodeRefreshToken = true;
+    const reAuthNoRtCb = await fetch(
+      `${baseUrl}/api/v1/providers/oauth/callback?code=${encodeURIComponent(reAuthCode)}&state=${encodeURIComponent(reAuthNoRtUrl.searchParams.get("state")!)}`,
+      { redirect: "manual" },
+    );
+    assert.equal(reAuthNoRtCb.status, 302);
+    assert.match(
+      reAuthNoRtCb.headers.get("location") ?? "",
+      new RegExp(`/providers/${prov.id}\\?oauth=connected$`),
+    );
+    const noRtDetail = (await (
+      await fetch(`${baseUrl}/api/v1/providers/${prov.id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as UpstreamProviderDetail;
+    assert.equal(noRtDetail.oauth?.status, UpstreamOAuthStatus.CONNECTED);
+    assert.equal(noRtDetail.oauth?.hasAccessToken, true);
+    assert.equal(noRtDetail.oauth?.hasRefreshToken, false);
+
+    // Reconnect once more WITH refresh token so we can test invalid_grant expiry path
+    const reAuthWithRtStart = (await (
+      await fetch(`${baseUrl}/api/v1/providers/${prov.id}/oauth/authorize`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as UpstreamOAuthAuthorizeResponse;
+    const reAuthWithRtUrl = new URL(reAuthWithRtStart.authorizeUrl);
+    const reAuthCode2 = "mock_auth_code_with_rt";
+    activeCodes.set(reAuthCode2, {
+      clientId: reAuthWithRtUrl.searchParams.get("client_id")!,
+      redirectUri: reAuthWithRtUrl.searchParams.get("redirect_uri")!,
+      codeChallenge: reAuthWithRtUrl.searchParams.get("code_challenge")!,
+      resource: reAuthWithRtUrl.searchParams.get("resource")!,
+      scope: "mcp:read mcp:write",
+    });
+    const reAuthWithRtCb = await fetch(
+      `${baseUrl}/api/v1/providers/oauth/callback?code=${encodeURIComponent(reAuthCode2)}&state=${encodeURIComponent(reAuthWithRtUrl.searchParams.get("state")!)}`,
+      { redirect: "manual" },
+    );
+    assert.equal(reAuthWithRtCb.status, 302);
+
+    // 9. Revoke BOTH access token and refresh token -> invalid_grant marks EXPIRED & logs provider.oauth.expired
     activeAccessTokens.clear();
     activeRefreshTokens.clear();
     const callExpired = await mcpRpc(acKey, "tools/call", {
@@ -790,7 +854,8 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
       .find((r) => r.action === "provider.oauth.expired");
     assert.ok(expiredAudit);
 
-    // 9. Changing upstream URL clears stored OAuth tokens so tokens cannot leak to a different endpoint
+    // 10. Changing upstream URL (even while Edit modal echoes old discovered endpoints & DCR clientId)
+    // clears tokens, stale discovered endpoints, DCR client, and pending states so Authorize re-discovers + re-registers
     const reAuthStart = (await (
       await fetch(`${baseUrl}/api/v1/providers/${prov.id}/oauth/authorize`, {
         method: "POST",
@@ -798,18 +863,39 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
       })
     ).json()) as UpstreamOAuthAuthorizeResponse;
     const staleState = new URL(reAuthStart.authorizeUrl).searchParams.get("state")!;
+    const beforePatchDetail = (await (
+      await fetch(`${baseUrl}/api/v1/providers/${prov.id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as UpstreamProviderDetail;
+
     const patchUrlRes = await fetch(`${baseUrl}/api/v1/providers/${prov.id}`, {
       method: "PATCH",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${adminToken}`,
       },
-      body: JSON.stringify({ url: `${mockOrigin}/mcp?v=2` }),
+      body: JSON.stringify({
+        url: `${mockOrigin}/mcp?v=2`,
+        oauth: {
+          issuerUrl: beforePatchDetail.oauth?.issuerUrl,
+          authorizationUrl: beforePatchDetail.oauth?.authorizationUrl,
+          tokenUrl: beforePatchDetail.oauth?.tokenUrl,
+          registrationUrl: beforePatchDetail.oauth?.registrationUrl,
+          clientId: beforePatchDetail.oauth?.clientId,
+        },
+      }),
     });
     assert.equal(patchUrlRes.status, 200);
     const afterUrlPatch = (await patchUrlRes.json()) as UpstreamProviderDetail;
     assert.equal(afterUrlPatch.oauth?.hasAccessToken, false);
     assert.equal(afterUrlPatch.oauth?.hasRefreshToken, false);
+    assert.equal(afterUrlPatch.oauth?.issuerUrl, null);
+    assert.equal(afterUrlPatch.oauth?.authorizationUrl, null);
+    assert.equal(afterUrlPatch.oauth?.tokenUrl, null);
+    assert.equal(afterUrlPatch.oauth?.registrationUrl, null);
+    assert.equal(afterUrlPatch.oauth?.clientId, null);
+    assert.equal(afterUrlPatch.oauth?.dynamicClientRegistered, false);
     assert.equal(
       afterUrlPatch.oauth?.status,
       UpstreamOAuthStatus.PENDING_AUTHORIZATION,
@@ -824,8 +910,19 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
       staleCb.headers.get("location") ?? "",
       /oauth=error&oauth_error=invalid_state/,
     );
+    // Next Authorize re-runs discovery + DCR cleanly
+    const dcrBeforeReDiscover = dcrCount;
+    const freshAuthRes = await fetch(
+      `${baseUrl}/api/v1/providers/${prov.id}/oauth/authorize`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(freshAuthRes.status, 200);
+    assert.equal(dcrCount, dcrBeforeReDiscover + 1);
 
-    // 10. Disconnect clears OAuth tokens and resets status
+    // 11. Disconnect clears OAuth tokens and resets status
     const discRes = await fetch(
       `${baseUrl}/api/v1/providers/${prov.id}/oauth/disconnect`,
       {
@@ -858,6 +955,36 @@ describe("Upstream OAuth 2.1 Client Authentication (Client Credentials & Auth Co
         oauth: {
           authorizationUrl: "http://127.0.0.1:9999/oauth/authorize",
           tokenUrl: "https://1.1.1.1/oauth/token",
+        },
+        authType: UpstreamAuthType.OAUTH2_AUTH_CODE,
+      },
+      {
+        slug: "ssrf-oauth-public-http-auth",
+        oauth: {
+          authorizationUrl: "http://1.1.1.1/oauth/authorize",
+          tokenUrl: "https://1.1.1.1/oauth/token",
+        },
+        authType: UpstreamAuthType.OAUTH2_AUTH_CODE,
+      },
+      {
+        slug: "ssrf-oauth-public-http-token",
+        oauth: {
+          clientId: "c1",
+          tokenUrl: "http://1.1.1.1/oauth/token",
+        },
+        authType: UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS,
+      },
+      {
+        slug: "ssrf-oauth-public-http-issuer",
+        oauth: {
+          issuerUrl: "http://1.1.1.1",
+        },
+        authType: UpstreamAuthType.OAUTH2_AUTH_CODE,
+      },
+      {
+        slug: "ssrf-oauth-public-http-reg",
+        oauth: {
+          registrationUrl: "http://1.1.1.1/oauth/register",
         },
         authType: UpstreamAuthType.OAUTH2_AUTH_CODE,
       },

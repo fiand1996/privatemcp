@@ -184,22 +184,49 @@ export function toUpstreamOAuthSummary(
   };
 }
 
+export async function assertSafeOAuthEndpointUrl(
+  rawUrl: string,
+  allowPrivateNetwork: boolean,
+  resolveDns = true,
+): Promise<URL> {
+  const parsed = resolveDns
+    ? await assertSafeUpstreamUrl(rawUrl, allowPrivateNetwork)
+    : assertSafeUpstreamUrlSyntax(rawUrl, allowPrivateNetwork);
+
+  if (!allowPrivateNetwork && parsed.protocol !== "https:") {
+    throw new AppError(
+      "OAuth 2.1 endpoints must use https:// unless 'Allow Private/LAN Network' is enabled",
+      400,
+      "SSRF_BLOCKED",
+    );
+  }
+  return parsed;
+}
+
 export async function validateOAuthConfigUrls(
   oauth: UpstreamOAuthConfigInput | undefined,
   allowPrivateNetwork: boolean,
 ): Promise<void> {
   if (!oauth) return;
   if (oauth.issuerUrl) {
-    await assertSafeUpstreamUrl(oauth.issuerUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(oauth.issuerUrl, allowPrivateNetwork, true);
   }
   if (oauth.tokenUrl) {
-    await assertSafeUpstreamUrl(oauth.tokenUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(oauth.tokenUrl, allowPrivateNetwork, true);
   }
   if (oauth.registrationUrl) {
-    await assertSafeUpstreamUrl(oauth.registrationUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(
+      oauth.registrationUrl,
+      allowPrivateNetwork,
+      true,
+    );
   }
   if (oauth.authorizationUrl) {
-    assertSafeUpstreamUrlSyntax(oauth.authorizationUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(
+      oauth.authorizationUrl,
+      allowPrivateNetwork,
+      false,
+    );
   }
 }
 
@@ -256,9 +283,16 @@ export function mergeOAuthMetaOnSave(
   const nextScopes = trimOptional(input?.scopes);
   const nextAudience = trimOptional(input?.audience);
 
+  const clientIdExplicitlyChanged =
+    nextClientId !== undefined && nextClientId !== (base.clientId ?? null);
+  const resetDcrClient =
+    urlChanged &&
+    Boolean(base.dynamicClientRegistered) &&
+    !clientIdExplicitlyChanged;
+
   const clientChanged =
     urlChanged ||
-    (nextClientId !== undefined && nextClientId !== (base.clientId ?? null)) ||
+    clientIdExplicitlyChanged ||
     (nextIssuer !== undefined && nextIssuer !== (base.issuerUrl ?? null)) ||
     (nextAuthUrl !== undefined &&
       nextAuthUrl !== (base.authorizationUrl ?? null)) ||
@@ -268,6 +302,7 @@ export function mergeOAuthMetaOnSave(
 
   const secretChanged =
     clearSecretConfig ||
+    resetDcrClient ||
     Boolean(input?.clearClientSecret) ||
     (input?.clientSecret !== undefined &&
       input.clientSecret !== null &&
@@ -275,7 +310,7 @@ export function mergeOAuthMetaOnSave(
 
   const nextSecrets: EncryptedProviderAuthPayload = {
     oauthClientSecret:
-      clearSecretConfig || input?.clearClientSecret
+      clearSecretConfig || input?.clearClientSecret || resetDcrClient
         ? undefined
         : input?.clientSecret !== undefined && input.clientSecret !== null
           ? input.clientSecret || undefined
@@ -296,8 +331,22 @@ export function mergeOAuthMetaOnSave(
       (secretChanged && existingSecrets.oauthAccessToken),
   );
 
-  const finalClientId =
-    nextClientId !== undefined ? nextClientId : (base.clientId ?? null);
+  const finalClientId = resetDcrClient
+    ? null
+    : nextClientId !== undefined
+      ? nextClientId
+      : (base.clientId ?? null);
+
+  const resolveEndpointOnSave = (
+    nextVal: string | null | undefined,
+    prevVal: string | null | undefined,
+  ): string | null => {
+    const prev = prevVal ?? null;
+    if (urlChanged) {
+      return nextVal !== undefined && nextVal !== prev ? nextVal : null;
+    }
+    return nextVal !== undefined ? nextVal : prev;
+  };
 
   let nextStatus = base.status;
   if (tokensCleared || !nextSecrets.oauthAccessToken) {
@@ -312,13 +361,10 @@ export function mergeOAuthMetaOnSave(
 
   const nextMeta: StoredUpstreamOAuthMeta = {
     status: nextStatus,
-    issuerUrl: nextIssuer !== undefined ? nextIssuer : (base.issuerUrl ?? null),
-    authorizationUrl:
-      nextAuthUrl !== undefined ? nextAuthUrl : (base.authorizationUrl ?? null),
-    tokenUrl:
-      nextTokenUrl !== undefined ? nextTokenUrl : (base.tokenUrl ?? null),
-    registrationUrl:
-      nextRegUrl !== undefined ? nextRegUrl : (base.registrationUrl ?? null),
+    issuerUrl: resolveEndpointOnSave(nextIssuer, base.issuerUrl),
+    authorizationUrl: resolveEndpointOnSave(nextAuthUrl, base.authorizationUrl),
+    tokenUrl: resolveEndpointOnSave(nextTokenUrl, base.tokenUrl),
+    registrationUrl: resolveEndpointOnSave(nextRegUrl, base.registrationUrl),
     clientId: finalClientId,
     scopes: nextScopes !== undefined ? nextScopes : (base.scopes ?? null),
     audience:
@@ -330,7 +376,7 @@ export function mergeOAuthMetaOnSave(
     connectedAt: tokensCleared ? null : (base.connectedAt ?? null),
     lastError: tokensCleared ? null : (base.lastError ?? null),
     dynamicClientRegistered:
-      nextClientId !== undefined && nextClientId !== (base.clientId ?? null)
+      resetDcrClient || clientIdExplicitlyChanged
         ? false
         : Boolean(base.dynamicClientRegistered),
   };
@@ -348,7 +394,11 @@ async function oauthFetch(
   init: RequestInit,
   timeoutMs = OAUTH_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
-  const safeUrl = await assertSafeUpstreamUrl(rawUrl, allowPrivateNetwork);
+  const safeUrl = await assertSafeOAuthEndpointUrl(
+    rawUrl,
+    allowPrivateNetwork,
+    true,
+  );
   const signal = init.signal
     ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs);
@@ -500,9 +550,10 @@ export async function discoverUpstreamOAuthMetadata(params: {
   manualScopes?: string | null;
 }): Promise<DiscoveredOAuthServer> {
   const { providerUrl, allowPrivateNetwork } = params;
-  const parsedProvider = await assertSafeUpstreamUrl(
+  const parsedProvider = await assertSafeOAuthEndpointUrl(
     providerUrl,
     allowPrivateNetwork,
+    true,
   );
 
   let issuerCandidate = params.manualIssuerUrl?.trim() || null;
@@ -544,10 +595,11 @@ export async function discoverUpstreamOAuthMetadata(params: {
           probeRes.headers.get("www-authenticate"),
         );
         if (wwwAuth.resource_metadata) {
-          // Validate resource_metadata URL against SSRF rules before queuing it
-          await assertSafeUpstreamUrl(
+          // Validate resource_metadata URL against SSRF & HTTPS rules before queuing it
+          await assertSafeOAuthEndpointUrl(
             wwwAuth.resource_metadata,
             allowPrivateNetwork,
+            true,
           );
           prmCandidates.push(wwwAuth.resource_metadata);
         }
@@ -602,7 +654,7 @@ export async function discoverUpstreamOAuthMetadata(params: {
           typeof doc.authorization_servers[0] === "string"
         ) {
           const authSrv = doc.authorization_servers[0].trim();
-          await assertSafeUpstreamUrl(authSrv, allowPrivateNetwork);
+          await assertSafeOAuthEndpointUrl(authSrv, allowPrivateNetwork, true);
           issuerCandidate = authSrv;
         }
         if (
@@ -630,7 +682,7 @@ export async function discoverUpstreamOAuthMetadata(params: {
       issuerCandidate = parsedProvider.origin;
     }
   } else {
-    await assertSafeUpstreamUrl(issuerCandidate, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(issuerCandidate, allowPrivateNetwork, true);
   }
 
   // Step 2: RFC 8414 Authorization Server Metadata (with OIDC discovery fallback)
@@ -662,9 +714,10 @@ export async function discoverUpstreamOAuthMetadata(params: {
         typeof doc.authorization_endpoint === "string" &&
         doc.authorization_endpoint.trim()
       ) {
-        assertSafeUpstreamUrlSyntax(
+        await assertSafeOAuthEndpointUrl(
           doc.authorization_endpoint.trim(),
           allowPrivateNetwork,
+          false,
         );
         discoveredAuthUrl = doc.authorization_endpoint.trim();
       }
@@ -672,9 +725,10 @@ export async function discoverUpstreamOAuthMetadata(params: {
         typeof doc.token_endpoint === "string" &&
         doc.token_endpoint.trim()
       ) {
-        await assertSafeUpstreamUrl(
+        await assertSafeOAuthEndpointUrl(
           doc.token_endpoint.trim(),
           allowPrivateNetwork,
+          true,
         );
         discoveredTokenUrl = doc.token_endpoint.trim();
       }
@@ -682,9 +736,10 @@ export async function discoverUpstreamOAuthMetadata(params: {
         typeof doc.registration_endpoint === "string" &&
         doc.registration_endpoint.trim()
       ) {
-        await assertSafeUpstreamUrl(
+        await assertSafeOAuthEndpointUrl(
           doc.registration_endpoint.trim(),
           allowPrivateNetwork,
+          true,
         );
         discoveredRegUrl = doc.registration_endpoint.trim();
       }
@@ -720,13 +775,13 @@ export async function discoverUpstreamOAuthMetadata(params: {
     params.manualRegistrationUrl?.trim() || discoveredRegUrl;
 
   if (finalAuthUrl) {
-    assertSafeUpstreamUrlSyntax(finalAuthUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(finalAuthUrl, allowPrivateNetwork, false);
   }
   if (finalTokenUrl) {
-    await assertSafeUpstreamUrl(finalTokenUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(finalTokenUrl, allowPrivateNetwork, true);
   }
   if (finalRegUrl) {
-    await assertSafeUpstreamUrl(finalRegUrl, allowPrivateNetwork);
+    await assertSafeOAuthEndpointUrl(finalRegUrl, allowPrivateNetwork, true);
   }
 
   return {
@@ -969,10 +1024,18 @@ export class UpstreamOAuthService {
       supportedAuthMethods = discovered.tokenEndpointAuthMethodsSupported;
     } else {
       if (authorizationUrl) {
-        assertSafeUpstreamUrlSyntax(authorizationUrl, row.allowPrivateNetwork);
+        await assertSafeOAuthEndpointUrl(
+          authorizationUrl,
+          row.allowPrivateNetwork,
+          false,
+        );
       }
       if (tokenUrl) {
-        await assertSafeUpstreamUrl(tokenUrl, row.allowPrivateNetwork);
+        await assertSafeOAuthEndpointUrl(
+          tokenUrl,
+          row.allowPrivateNetwork,
+          true,
+        );
       }
     }
 
@@ -1322,8 +1385,7 @@ export class UpstreamOAuthService {
         ...currentSecrets,
         oauthClientSecret: clientSecret ?? currentSecrets.oauthClientSecret,
         oauthAccessToken: parsed.token.accessToken,
-        oauthRefreshToken:
-          parsed.token.refreshToken ?? currentSecrets.oauthRefreshToken,
+        oauthRefreshToken: parsed.token.refreshToken,
       };
 
       db.transaction((tx) => {
