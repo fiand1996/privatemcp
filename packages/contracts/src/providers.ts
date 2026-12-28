@@ -5,6 +5,7 @@ import type {
   ToolDriftChangeKind,
   ToolPrefixMode,
   UpstreamAuthType,
+  UpstreamOAuthStatus,
   UpstreamToolReviewStatus,
   UpstreamTransport,
 } from "./enums.js";
@@ -60,6 +61,42 @@ export interface UpstreamProviderToolItem {
   policy: UpstreamToolPolicy;
 }
 
+export interface UpstreamOAuthConfigInput {
+  issuerUrl?: string | null;
+  authorizationUrl?: string | null;
+  tokenUrl?: string | null;
+  registrationUrl?: string | null;
+  clientId?: string | null;
+  clientSecret?: string | null;
+  scopes?: string | null;
+  audience?: string | null;
+  clearClientSecret?: boolean;
+}
+
+export interface UpstreamOAuthSummary {
+  status: UpstreamOAuthStatus;
+  issuerUrl: string | null;
+  authorizationUrl: string | null;
+  tokenUrl: string | null;
+  registrationUrl: string | null;
+  clientId: string | null;
+  hasClientSecret: boolean;
+  scopes: string | null;
+  audience: string | null;
+  tokenExpiresAt: number | null;
+  hasAccessToken: boolean;
+  hasRefreshToken: boolean;
+  connectedAt: number | null;
+  lastError: string | null;
+  dynamicClientRegistered: boolean;
+}
+
+export interface UpstreamOAuthAuthorizeResponse {
+  authorizeUrl: string;
+  expiresAt: number;
+  dynamicClientRegistered: boolean;
+}
+
 export interface UpstreamProviderRecord {
   id: string;
   slug: string;
@@ -72,6 +109,7 @@ export interface UpstreamProviderRecord {
   authType: UpstreamAuthType;
   authHeaderName: string | null;
   hasSecretConfig: boolean;
+  oauth: UpstreamOAuthSummary | null;
   allowPrivateNetwork: boolean;
   timeoutMs: number;
   command: string | null;
@@ -116,6 +154,7 @@ export interface CreateUpstreamProviderInput {
   authHeaderName?: string;
   authSecret?: string;
   customHeaders?: Record<string, string>;
+  oauth?: UpstreamOAuthConfigInput;
   allowPrivateNetwork?: boolean;
   timeoutMs?: number;
   command?: string;
@@ -138,6 +177,7 @@ export interface UpdateUpstreamProviderInput {
   authHeaderName?: string;
   authSecret?: string;
   customHeaders?: Record<string, string>;
+  oauth?: UpstreamOAuthConfigInput;
   clearSecretConfig?: boolean;
   allowPrivateNetwork?: boolean;
   timeoutMs?: number;

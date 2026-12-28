@@ -153,6 +153,8 @@ export enum UpstreamAuthType {
   BEARER = "bearer",
   API_KEY_HEADER = "api_key_header",
   CUSTOM_HEADERS = "custom_headers",
+  OAUTH2_CLIENT_CREDENTIALS = "oauth2_client_credentials",
+  OAUTH2_AUTH_CODE = "oauth2_auth_code",
 }
 
 export const UPSTREAM_AUTH_TYPES = [
@@ -160,6 +162,24 @@ export const UPSTREAM_AUTH_TYPES = [
   UpstreamAuthType.BEARER,
   UpstreamAuthType.API_KEY_HEADER,
   UpstreamAuthType.CUSTOM_HEADERS,
+  UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS,
+  UpstreamAuthType.OAUTH2_AUTH_CODE,
+] as const;
+
+export enum UpstreamOAuthStatus {
+  NOT_CONFIGURED = "not_configured",
+  PENDING_AUTHORIZATION = "pending_authorization",
+  CONNECTED = "connected",
+  EXPIRED = "expired",
+  ERROR = "error",
+}
+
+export const UPSTREAM_OAUTH_STATUSES = [
+  UpstreamOAuthStatus.NOT_CONFIGURED,
+  UpstreamOAuthStatus.PENDING_AUTHORIZATION,
+  UpstreamOAuthStatus.CONNECTED,
+  UpstreamOAuthStatus.EXPIRED,
+  UpstreamOAuthStatus.ERROR,
 ] as const;
 
 export enum ProviderStatus {

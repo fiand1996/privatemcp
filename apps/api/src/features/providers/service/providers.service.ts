@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SseError } from "@modelcontextprotocol/sdk/client/sse.js";
 import { desc, eq } from "drizzle-orm";
 import {
   AuditAuthType,
@@ -13,6 +15,7 @@ import {
   ToolDriftChangeKind,
   ToolPrefixMode,
   UpstreamAuthType,
+  UpstreamOAuthStatus,
   UpstreamToolReviewStatus,
   UpstreamTransport,
   type DiscoveredUpstreamTool,
@@ -49,7 +52,18 @@ import type {
   McpProvider,
 } from "../../mcp/core/types.js";
 import { isToolAllowedByMountOptions } from "../../mcp/core/registry.js";
-import { mcpProviders } from "../schema/providers.schema.js";
+import { mcpProviders, upstreamOAuthStates } from "../schema/providers.schema.js";
+import {
+  decryptProviderAuthPayload,
+  encryptProviderAuthPayload,
+  isOAuthUpstreamAuthType,
+  mergeOAuthMetaOnSave,
+  parseStoredOAuthMeta,
+  toUpstreamOAuthSummary,
+  UpstreamOAuthService,
+  validateOAuthConfigUrls,
+  type EncryptedProviderAuthPayload,
+} from "./upstream-oauth.service.js";
 import { assertSafeUpstreamUrl } from "../drivers/ssrf.js";
 import {
   jsonSchemaToToolParameters,
@@ -75,11 +89,6 @@ import type {
 const RESERVED_SLUGS = new Set(["server-ops", "builtin", "new"]);
 
 type ProviderRow = typeof mcpProviders.$inferSelect;
-
-interface EncryptedAuthPayload {
-  authSecret?: string;
-  customHeaders?: Record<string, string>;
-}
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -220,14 +229,7 @@ function tokenHasScope(token: VerifiedMcpToken, required: McpScope): boolean {
 }
 
 function decryptAuthPayload(row: ProviderRow): DecryptedHttpAuthConfig {
-  let payload: EncryptedAuthPayload = {};
-  if (row.encryptedAuthJson) {
-    try {
-      payload = JSON.parse(decryptSecret(row.encryptedAuthJson)) as EncryptedAuthPayload;
-    } catch {
-      payload = {};
-    }
-  }
+  const payload = decryptProviderAuthPayload(row.encryptedAuthJson);
   return {
     authType: row.authType,
     authHeaderName: row.authHeaderName,
@@ -248,7 +250,10 @@ function decryptEnvMap(row: ProviderRow): Record<string, string> {
   }
 }
 
-function buildHttpConfig(row: ProviderRow): UpstreamHttpConnectionConfig {
+function buildHttpConfig(
+  row: ProviderRow,
+  oauthBearerToken?: string,
+): UpstreamHttpConnectionConfig {
   if (!row.url) {
     throw new AppError(
       `Provider '${row.name}' is missing an upstream URL`,
@@ -256,6 +261,15 @@ function buildHttpConfig(row: ProviderRow): UpstreamHttpConnectionConfig {
       "INVALID_UPSTREAM_URL",
     );
   }
+  const auth: DecryptedHttpAuthConfig =
+    oauthBearerToken !== undefined
+      ? {
+          authType: UpstreamAuthType.BEARER,
+          authHeaderName: null,
+          authSecret: oauthBearerToken,
+        }
+      : decryptAuthPayload(row);
+
   return {
     providerId: row.id,
     url: row.url,
@@ -263,11 +277,65 @@ function buildHttpConfig(row: ProviderRow): UpstreamHttpConnectionConfig {
       row.transport === UpstreamTransport.SSE
         ? UpstreamTransport.SSE
         : UpstreamTransport.STREAMABLE_HTTP,
-    auth: decryptAuthPayload(row),
+    auth,
     allowPrivateNetwork: row.allowPrivateNetwork,
     timeoutMs: row.timeoutMs,
     idleTimeoutMs: row.idleTimeoutMs,
   };
+}
+
+function isUpstreamUnauthorizedError(err: unknown): boolean {
+  if (err instanceof AppError) {
+    return false;
+  }
+  if (err instanceof StreamableHTTPError) {
+    return err.code === 401;
+  }
+  if (err instanceof SseError) {
+    return err.code === 401;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b401\b|unauthorized|invalid_token/i.test(msg);
+}
+
+async function withUpstreamOAuthRetry<T>(
+  row: ProviderRow,
+  run: (cfg: UpstreamHttpConnectionConfig) => Promise<T>,
+  actor?: UserProfile,
+): Promise<T> {
+  if (!isOAuthUpstreamAuthType(row.authType)) {
+    return run(buildHttpConfig(row));
+  }
+
+  const initialToken = await UpstreamOAuthService.getAccessToken(row.id);
+  try {
+    return await run(buildHttpConfig(row, initialToken));
+  } catch (err: unknown) {
+    if (!isUpstreamUnauthorizedError(err)) {
+      throw err;
+    }
+
+    await upstreamHttpPool.evict(row.id);
+    const refreshedToken = await UpstreamOAuthService.getAccessToken(row.id, {
+      forceRefresh: true,
+      failedAccessToken: initialToken,
+    });
+    await upstreamHttpPool.evict(row.id);
+
+    try {
+      return await run(buildHttpConfig(row, refreshedToken));
+    } catch (retryErr: unknown) {
+      if (isUpstreamUnauthorizedError(retryErr)) {
+        UpstreamOAuthService.markAuthFailure(
+          row.id,
+          UpstreamOAuthStatus.EXPIRED,
+          "Upstream MCP server rejected refreshed OAuth token (HTTP 401)",
+          actor,
+        );
+      }
+      throw retryErr;
+    }
+  }
 }
 
 function buildStdioConfig(row: ProviderRow): StdioConnectionConfig {
@@ -354,6 +422,7 @@ function toProviderRecord(row: ProviderRow): UpstreamProviderRecord {
     authType: row.authType,
     authHeaderName: row.authHeaderName,
     hasSecretConfig: Boolean(row.encryptedAuthJson),
+    oauth: toUpstreamOAuthSummary(row),
     allowPrivateNetwork: row.allowPrivateNetwork,
     timeoutMs: row.timeoutMs,
     command: row.command,
@@ -551,10 +620,8 @@ class UpstreamMcpProvider implements McpProvider {
                     tool.name,
                     rawArgs,
                   )
-                : await UpstreamHttpDriver.callTool(
-                    buildHttpConfig(this.row),
-                    tool.name,
-                    rawArgs,
+                : await withUpstreamOAuthRetry(this.row, (cfg) =>
+                    UpstreamHttpDriver.callTool(cfg, tool.name, rawArgs),
                   );
 
             const preview = serializeUpstreamContent(
@@ -717,20 +784,41 @@ export class ProvidersService {
       );
     }
 
+    const authType = isStdio
+      ? UpstreamAuthType.NONE
+      : (input.authType ?? UpstreamAuthType.NONE);
+    const allowPrivateNetwork = isStdio
+      ? false
+      : Boolean(input.allowPrivateNetwork);
+
     if (!isStdio && input.url) {
-      await assertSafeUpstreamUrl(input.url, Boolean(input.allowPrivateNetwork));
+      await assertSafeUpstreamUrl(input.url, allowPrivateNetwork);
+    }
+    if (!isStdio && isOAuthUpstreamAuthType(authType)) {
+      await validateOAuthConfigUrls(input.oauth, allowPrivateNetwork);
     }
 
     let encryptedAuthJson: string | null = null;
-    if (
+    let oauthMetaJson: string | null = null;
+    if (!isStdio && isOAuthUpstreamAuthType(authType)) {
+      const merged = mergeOAuthMetaOnSave(
+        authType,
+        null,
+        input.oauth,
+        {},
+        false,
+      );
+      oauthMetaJson = merged.metaJson;
+      encryptedAuthJson = encryptProviderAuthPayload(merged.secrets);
+    } else if (
       !isStdio &&
       (input.authSecret ||
         (input.customHeaders && Object.keys(input.customHeaders).length > 0))
     ) {
-      const payload: EncryptedAuthPayload = {};
+      const payload: EncryptedProviderAuthPayload = {};
       if (input.authSecret) payload.authSecret = input.authSecret;
       if (input.customHeaders) payload.customHeaders = input.customHeaders;
-      encryptedAuthJson = encryptSecret(JSON.stringify(payload));
+      encryptedAuthJson = encryptProviderAuthPayload(payload);
     }
 
     let encryptedEnvJson: string | null = null;
@@ -757,14 +845,11 @@ export class ProvidersService {
           transport: input.transport,
           enabled: input.enabled ?? true,
           url: isStdio ? null : (input.url ?? null),
-          authType: isStdio
-            ? UpstreamAuthType.NONE
-            : (input.authType ?? UpstreamAuthType.NONE),
+          authType,
           authHeaderName: isStdio ? null : (input.authHeaderName ?? null),
           encryptedAuthJson,
-          allowPrivateNetwork: isStdio
-            ? false
-            : Boolean(input.allowPrivateNetwork),
+          oauthMetaJson,
+          allowPrivateNetwork,
           timeoutMs: input.timeoutMs ?? CONFIG.UPSTREAM_DEFAULT_TIMEOUT_MS,
           command: isStdio ? (input.command ?? null) : null,
           argsJson: JSON.stringify(isStdio ? (input.args ?? []) : []),
@@ -829,27 +914,91 @@ export class ProvidersService {
     const nextAllowPrivate =
       input.allowPrivateNetwork ?? existing.allowPrivateNetwork;
     const nextUrl = isStdio ? null : (input.url ?? existing.url);
+    const nextAuthType = isStdio
+      ? UpstreamAuthType.NONE
+      : (input.authType ?? existing.authType);
     if (!isStdio && nextUrl) {
       await assertSafeUpstreamUrl(nextUrl, nextAllowPrivate);
     }
+    if (!isStdio && isOAuthUpstreamAuthType(nextAuthType)) {
+      await validateOAuthConfigUrls(input.oauth, nextAllowPrivate);
+    }
 
     let encryptedAuthJson = existing.encryptedAuthJson;
-    if (isStdio || input.clearSecretConfig) {
+    let oauthMetaJson = existing.oauthMetaJson;
+    let shouldClearOAuthStates =
+      isStdio ||
+      nextAuthType !== existing.authType ||
+      nextAllowPrivate !== existing.allowPrivateNetwork ||
+      Boolean(existing.url && nextUrl && existing.url !== nextUrl);
+    const currentSecrets = decryptProviderAuthPayload(
+      existing.encryptedAuthJson,
+    );
+
+    if (isStdio) {
       encryptedAuthJson = null;
-    } else if (
-      input.authSecret !== undefined ||
-      input.customHeaders !== undefined
-    ) {
-      const current = decryptAuthPayload(existing);
-      const nextPayload: EncryptedAuthPayload = {
-        authSecret:
-          input.authSecret !== undefined ? input.authSecret : current.authSecret,
-        customHeaders:
-          input.customHeaders !== undefined
-            ? input.customHeaders
-            : current.customHeaders,
-      };
-      encryptedAuthJson = encryptSecret(JSON.stringify(nextPayload));
+      oauthMetaJson = null;
+    } else if (isOAuthUpstreamAuthType(nextAuthType)) {
+      const sameOAuthFlow = existing.authType === nextAuthType;
+      const urlChanged = Boolean(
+        existing.url && nextUrl && existing.url !== nextUrl,
+      );
+      const existingOAuthMeta = sameOAuthFlow
+        ? parseStoredOAuthMeta(existing.oauthMetaJson)
+        : null;
+      const baseSecrets: EncryptedProviderAuthPayload = sameOAuthFlow
+        ? currentSecrets
+        : { oauthClientSecret: currentSecrets.oauthClientSecret };
+      const merged = mergeOAuthMetaOnSave(
+        nextAuthType,
+        existingOAuthMeta,
+        input.oauth,
+        baseSecrets,
+        Boolean(input.clearSecretConfig),
+        urlChanged,
+      );
+      if (merged.tokensCleared) {
+        shouldClearOAuthStates = true;
+      }
+      if (merged.metaJson) {
+        const parsedMeta = parseStoredOAuthMeta(merged.metaJson);
+        if (
+          nextAuthType === UpstreamAuthType.OAUTH2_CLIENT_CREDENTIALS &&
+          !parsedMeta.clientId
+        ) {
+          throw new AppError(
+            "Client ID is required for OAuth 2.1 client credentials providers",
+            400,
+            "OAUTH_CLIENT_ID_REQUIRED",
+          );
+        }
+        if (!nextAllowPrivate) {
+          await validateOAuthConfigUrls(parsedMeta, nextAllowPrivate);
+        }
+      }
+      oauthMetaJson = merged.metaJson;
+      encryptedAuthJson = encryptProviderAuthPayload(merged.secrets);
+    } else {
+      oauthMetaJson = null;
+      if (input.clearSecretConfig) {
+        encryptedAuthJson = null;
+      } else if (
+        input.authSecret !== undefined ||
+        input.customHeaders !== undefined ||
+        isOAuthUpstreamAuthType(existing.authType)
+      ) {
+        const nextPayload: EncryptedProviderAuthPayload = {
+          authSecret:
+            input.authSecret !== undefined
+              ? input.authSecret
+              : currentSecrets.authSecret,
+          customHeaders:
+            input.customHeaders !== undefined
+              ? input.customHeaders
+              : currentSecrets.customHeaders,
+        };
+        encryptedAuthJson = encryptProviderAuthPayload(nextPayload);
+      }
     }
 
     let encryptedEnvJson = existing.encryptedEnvJson;
@@ -866,6 +1015,11 @@ export class ProvidersService {
 
     const now = Date.now();
     const updated = db.transaction((tx) => {
+      if (shouldClearOAuthStates) {
+        tx.delete(upstreamOAuthStates)
+          .where(eq(upstreamOAuthStates.providerId, id))
+          .run();
+      }
       tx.update(mcpProviders)
         .set({
           name: input.name ?? existing.name,
@@ -876,15 +1030,14 @@ export class ProvidersService {
           transport: nextTransport,
           enabled: input.enabled ?? existing.enabled,
           url: nextUrl,
-          authType: isStdio
-            ? UpstreamAuthType.NONE
-            : (input.authType ?? existing.authType),
+          authType: nextAuthType,
           authHeaderName: isStdio
             ? null
             : input.authHeaderName !== undefined
               ? input.authHeaderName
               : existing.authHeaderName,
           encryptedAuthJson,
+          oauthMetaJson,
           allowPrivateNetwork: isStdio ? false : nextAllowPrivate,
           timeoutMs: input.timeoutMs ?? existing.timeoutMs,
           command: isStdio ? (input.command ?? existing.command) : null,
@@ -946,7 +1099,12 @@ export class ProvidersService {
       stdioProviderPool.evict(id),
       upstreamHttpPool.evict(id),
     ]);
-    db.delete(mcpProviders).where(eq(mcpProviders.id, id)).run();
+    db.transaction((tx) => {
+      tx.delete(upstreamOAuthStates)
+        .where(eq(upstreamOAuthStates.providerId, id))
+        .run();
+      tx.delete(mcpProviders).where(eq(mcpProviders.id, id)).run();
+    });
 
     sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {
       id,
@@ -973,7 +1131,11 @@ export class ProvidersService {
       const discovered =
         row.transport === UpstreamTransport.STDIO
           ? await stdioProviderPool.discoverTools(buildStdioConfig(row))
-          : await UpstreamHttpDriver.discoverTools(buildHttpConfig(row));
+          : await withUpstreamOAuthRetry(
+              row,
+              (cfg) => UpstreamHttpDriver.discoverTools(cfg),
+              actor,
+            );
 
       const previousTools = safeJsonParse<DiscoveredUpstreamTool[]>(
         row.cachedToolsJson,
