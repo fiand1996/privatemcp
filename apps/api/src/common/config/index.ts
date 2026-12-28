@@ -120,6 +120,10 @@ export const CONFIG = {
     process.env.UPSTREAM_DEFAULT_TIMEOUT_MS,
     30_000,
   ),
+  UPSTREAM_HTTP_IDLE_TIMEOUT_MS: parseIntEnv(
+    process.env.UPSTREAM_HTTP_IDLE_TIMEOUT_MS,
+    5 * 60 * 1000,
+  ),
   STDIO_IDLE_TIMEOUT_MS: parseIntEnv(
     process.env.STDIO_IDLE_TIMEOUT_MS,
     5 * 60 * 1000,

@@ -1,7 +1,15 @@
+import crypto from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  SSEClientTransport,
+  SseError,
+} from "@modelcontextprotocol/sdk/client/sse.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import {
   UpstreamAuthType,
   UpstreamTransport,
@@ -9,7 +17,12 @@ import {
 } from "@repo/contracts";
 import { CONFIG } from "../../../common/config/index.js";
 import { AppError } from "../../../common/errors/index.js";
+import { createScopedLogger } from "../../../common/logger/index.js";
 import { assertSafeUpstreamUrl } from "./ssrf.js";
+
+const log = createScopedLogger("UpstreamHttpPool");
+
+const TERMINATE_SESSION_TIMEOUT_MS = 1_500;
 
 export interface DecryptedHttpAuthConfig {
   authType: UpstreamAuthType;
@@ -25,11 +38,21 @@ export interface UpstreamToolCallResult {
 }
 
 export interface UpstreamHttpConnectionConfig {
+  providerId?: string;
   url: string;
   transport: UpstreamTransport.STREAMABLE_HTTP | UpstreamTransport.SSE;
   auth: DecryptedHttpAuthConfig;
   allowPrivateNetwork: boolean;
   timeoutMs: number;
+  idleTimeoutMs?: number;
+}
+
+interface PooledHttpEntry {
+  client: Client;
+  transport: StreamableHTTPClientTransport | SSEClientTransport;
+  fingerprint: string;
+  idleTimer: NodeJS.Timeout | null;
+  closed: boolean;
 }
 
 function buildUpstreamHeaders(
@@ -53,6 +76,83 @@ function buildUpstreamHeaders(
     }
   }
   return headers;
+}
+
+function computeFingerprint(config: UpstreamHttpConnectionConfig): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        url: config.url,
+        transport: config.transport,
+        auth: config.auth,
+        allowPrivateNetwork: config.allowPrivateNetwork,
+        timeoutMs: config.timeoutMs,
+      }),
+    )
+    .digest("hex");
+}
+
+function resolvePoolKey(
+  config: UpstreamHttpConnectionConfig,
+  fingerprint: string,
+): string {
+  return config.providerId ? config.providerId : `anon:${fingerprint}`;
+}
+
+function isRetryableSessionError(err: unknown, entry: PooledHttpEntry): boolean {
+  if (err instanceof AppError) {
+    return false;
+  }
+  if (err instanceof StreamableHTTPError) {
+    if (err.code === 401 || err.code === 403) return false;
+    if (err.code === 404 || err.code === 410) return true;
+    if (err.code === 400 && /session/i.test(err.message)) return true;
+    return false;
+  }
+  if (err instanceof SseError) {
+    if (err.code === 401 || err.code === 403) return false;
+    return err.code === 404 || err.code === 410 || err.code === undefined;
+  }
+  if (err instanceof McpError) {
+    return err.code === ErrorCode.ConnectionClosed;
+  }
+  if (entry.closed) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /not connected|connection closed|transport.*closed|session.*(not found|expired|invalid)|unknown session|fetch failed|econnreset|socket.*closed/i.test(
+    msg,
+  );
+}
+
+async function closePooledEntry(entry: PooledHttpEntry): Promise<void> {
+  entry.closed = true;
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+
+  if (
+    entry.transport instanceof StreamableHTTPClientTransport &&
+    entry.transport.sessionId
+  ) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        entry.transport.terminateSession().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TERMINATE_SESSION_TIMEOUT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  await entry.client.close().catch(() => {});
+  await entry.transport.close().catch(() => {});
 }
 
 export function createHeaderInjectingFetch(
@@ -83,9 +183,18 @@ export function createHeaderInjectingFetch(
         mergedHeaders.set(key, value);
       }
     }
-    const signal = init?.signal
-      ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
-      : AbortSignal.timeout(timeoutMs);
+
+    const method = (init?.method ?? "GET").toUpperCase();
+    const accept = (mergedHeaders.get("accept") ?? "").toLowerCase();
+    const isPersistentSseGet =
+      method === "GET" && accept.includes("text/event-stream");
+
+    const signal = isPersistentSseGet
+      ? init?.signal
+      : init?.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+
     return fetch(input, {
       ...init,
       headers: mergedHeaders,
@@ -95,65 +204,235 @@ export function createHeaderInjectingFetch(
   };
 }
 
-async function withUpstreamHttpClient<T>(
-  config: UpstreamHttpConnectionConfig,
-  fn: (client: Client) => Promise<T>,
-): Promise<T> {
-  const safeUrl = await assertSafeUpstreamUrl(
-    config.url,
-    config.allowPrivateNetwork,
-  );
-  const headers = buildUpstreamHeaders(config.auth);
-  const customFetch = createHeaderInjectingFetch(
-    headers,
-    config.timeoutMs,
-    config.allowPrivateNetwork,
-    safeUrl.origin,
-  );
+class UpstreamHttpPoolImpl {
+  private readonly pool = new Map<string, PooledHttpEntry>();
+  private readonly pending = new Map<
+    string,
+    { promise: Promise<PooledHttpEntry>; fingerprint: string }
+  >();
+  private readonly generations = new Map<string, number>();
 
-  const client = new Client(
-    { name: "privatemcp-gateway", version: CONFIG.APP_VERSION },
-    { capabilities: {} },
-  );
-
-  const transport =
-    config.transport === UpstreamTransport.SSE
-      ? new SSEClientTransport(safeUrl, {
-          fetch: customFetch,
-          requestInit: { headers },
-        })
-      : new StreamableHTTPClientTransport(safeUrl, {
-          fetch: customFetch,
-          requestInit: { headers },
-        });
-
-  let timer: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(
-        new Error(
-          `Upstream MCP request timed out after ${config.timeoutMs}ms`,
-        ),
-      );
-    }, config.timeoutMs);
-    timer.unref();
-  });
-
-  try {
-    await Promise.race([client.connect(transport), timeoutPromise]);
-    return await Promise.race([fn(client), timeoutPromise]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    await client.close().catch(() => {});
-    await transport.close().catch(() => {});
+  private getGeneration(key: string): number {
+    return this.generations.get(key) ?? 0;
   }
-}
 
-export class UpstreamHttpDriver {
-  static async discoverTools(
+  private bumpGeneration(key: string): number {
+    const next = this.getGeneration(key) + 1;
+    this.generations.set(key, next);
+    return next;
+  }
+
+  private scheduleIdle(
+    key: string,
+    entry: PooledHttpEntry,
+    idleMs?: number,
+  ): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    const effectiveIdle = Math.max(
+      50,
+      idleMs && idleMs > 0 ? idleMs : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS,
+    );
+    entry.idleTimer = setTimeout(() => {
+      log.info({ providerId: key }, "Closing idle HTTP/SSE MCP upstream session");
+      void this.evictEntry(key, entry);
+    }, effectiveIdle);
+    entry.idleTimer.unref();
+  }
+
+  private async withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+  ): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(`Upstream MCP request timed out after ${timeoutMs}ms`),
+            );
+          }, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async getOrConnect(
+    config: UpstreamHttpConnectionConfig,
+  ): Promise<{ entry: PooledHttpEntry; reused: boolean; key: string }> {
+    const fingerprint = computeFingerprint(config);
+    const key = resolvePoolKey(config, fingerprint);
+
+    const existing = this.pool.get(key);
+    if (existing && !existing.closed && existing.fingerprint === fingerprint) {
+      this.scheduleIdle(key, existing, config.idleTimeoutMs);
+      return { entry: existing, reused: true, key };
+    }
+
+    if (existing) {
+      await this.evictEntry(key, existing);
+    }
+
+    const inflight = this.pending.get(key);
+    if (inflight && inflight.fingerprint === fingerprint) {
+      const entry = await inflight.promise;
+      if (!entry.closed && entry.fingerprint === fingerprint) {
+        this.scheduleIdle(key, entry, config.idleTimeoutMs);
+        return { entry, reused: false, key };
+      }
+    }
+
+    const gen = this.getGeneration(key);
+    const connectPromise = (async (): Promise<PooledHttpEntry> => {
+      const safeUrl = await assertSafeUpstreamUrl(
+        config.url,
+        config.allowPrivateNetwork,
+      );
+      const headers = buildUpstreamHeaders(config.auth);
+      const customFetch = createHeaderInjectingFetch(
+        headers,
+        config.timeoutMs,
+        config.allowPrivateNetwork,
+        safeUrl.origin,
+      );
+
+      const client = new Client(
+        { name: "privatemcp-gateway", version: CONFIG.APP_VERSION },
+        { capabilities: {} },
+      );
+
+      const transport =
+        config.transport === UpstreamTransport.SSE
+          ? new SSEClientTransport(safeUrl, {
+              fetch: customFetch,
+              requestInit: { headers },
+            })
+          : new StreamableHTTPClientTransport(safeUrl, {
+              fetch: customFetch,
+              requestInit: { headers },
+            });
+
+      const entry: PooledHttpEntry = {
+        client,
+        transport,
+        fingerprint,
+        idleTimer: null,
+        closed: false,
+      };
+
+      transport.onclose = () => {
+        entry.closed = true;
+        if (entry.idleTimer) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = null;
+        }
+        if (this.pool.get(key) === entry) {
+          this.pool.delete(key);
+        }
+      };
+
+      transport.onerror = (err) => {
+        if (config.transport === UpstreamTransport.SSE) {
+          entry.closed = true;
+          if (this.pool.get(key) === entry) {
+            this.pool.delete(key);
+          }
+        }
+        log.debug(
+          { providerId: key, err: err.message },
+          "Upstream HTTP/SSE transport error",
+        );
+      };
+
+      try {
+        await this.withTimeout(client.connect(transport), config.timeoutMs);
+      } catch (err) {
+        await closePooledEntry(entry);
+        throw err;
+      }
+
+      if (this.getGeneration(key) !== gen || entry.closed) {
+        await closePooledEntry(entry);
+        throw new Error(
+          `Upstream MCP connection for '${key}' was cancelled while initializing`,
+        );
+      }
+
+      this.pool.set(key, entry);
+      this.scheduleIdle(key, entry, config.idleTimeoutMs);
+      return entry;
+    })();
+
+    const pendingRecord = { promise: connectPromise, fingerprint };
+    this.pending.set(key, pendingRecord);
+    try {
+      const entry = await connectPromise;
+      return { entry, reused: false, key };
+    } finally {
+      if (this.pending.get(key) === pendingRecord) {
+        this.pending.delete(key);
+      }
+    }
+  }
+
+  private async evictEntry(key: string, entry: PooledHttpEntry): Promise<void> {
+    if (this.pool.get(key) === entry) {
+      this.pool.delete(key);
+    }
+    await closePooledEntry(entry);
+  }
+
+  private async executeWithReconnect<T>(
+    config: UpstreamHttpConnectionConfig,
+    fn: (client: Client) => Promise<T>,
+  ): Promise<T> {
+    const { entry, reused, key } = await this.getOrConnect(config);
+
+    try {
+      const result = await this.withTimeout(fn(entry.client), config.timeoutMs);
+      this.scheduleIdle(key, entry, config.idleTimeoutMs);
+      return result;
+    } catch (err) {
+      const shouldRetry = isRetryableSessionError(err, entry);
+      if (shouldRetry || entry.closed) {
+        await this.evictEntry(key, entry);
+      }
+      if (!reused || !shouldRetry) {
+        throw err;
+      }
+
+      log.info(
+        { providerId: key },
+        "Reconnecting expired/dropped HTTP/SSE upstream MCP session",
+      );
+      const fresh = await this.getOrConnect(config);
+      try {
+        const result = await this.withTimeout(
+          fn(fresh.entry.client),
+          config.timeoutMs,
+        );
+        this.scheduleIdle(fresh.key, fresh.entry, config.idleTimeoutMs);
+        return result;
+      } catch (retryErr) {
+        if (isRetryableSessionError(retryErr, fresh.entry) || fresh.entry.closed) {
+          await this.evictEntry(fresh.key, fresh.entry);
+        }
+        throw retryErr;
+      }
+    }
+  }
+
+  async discoverTools(
     config: UpstreamHttpConnectionConfig,
   ): Promise<DiscoveredUpstreamTool[]> {
-    return withUpstreamHttpClient(config, async (client) => {
+    return this.executeWithReconnect(config, async (client) => {
       const res = await client.listTools();
       return (res.tools ?? []).map((t) => ({
         name: t.name,
@@ -175,12 +454,12 @@ export class UpstreamHttpDriver {
     });
   }
 
-  static async callTool(
+  async callTool(
     config: UpstreamHttpConnectionConfig,
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<UpstreamToolCallResult> {
-    return withUpstreamHttpClient(config, async (client) => {
+    return this.executeWithReconnect(config, async (client) => {
       const res = await client.callTool({
         name: toolName,
         arguments: args,
@@ -209,5 +488,50 @@ export class UpstreamHttpDriver {
         isError: Boolean(res.isError),
       };
     });
+  }
+
+  hasSession(providerId: string): boolean {
+    const entry = this.pool.get(providerId);
+    return Boolean(entry && !entry.closed);
+  }
+
+  getPoolSize(): number {
+    return this.pool.size;
+  }
+
+  async evict(providerId: string): Promise<void> {
+    this.bumpGeneration(providerId);
+    this.pending.delete(providerId);
+    const entry = this.pool.get(providerId);
+    if (entry) {
+      this.pool.delete(providerId);
+      await closePooledEntry(entry);
+    }
+  }
+
+  async shutdownAll(): Promise<void> {
+    const allKeys = new Set([
+      ...this.pool.keys(),
+      ...this.pending.keys(),
+    ]);
+    await Promise.all(Array.from(allKeys).map((id) => this.evict(id)));
+  }
+}
+
+export const upstreamHttpPool = new UpstreamHttpPoolImpl();
+
+export class UpstreamHttpDriver {
+  static async discoverTools(
+    config: UpstreamHttpConnectionConfig,
+  ): Promise<DiscoveredUpstreamTool[]> {
+    return upstreamHttpPool.discoverTools(config);
+  }
+
+  static async callTool(
+    config: UpstreamHttpConnectionConfig,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<UpstreamToolCallResult> {
+    return upstreamHttpPool.callTool(config, toolName, args);
   }
 }

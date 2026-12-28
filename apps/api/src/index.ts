@@ -16,6 +16,7 @@ import { RevisionsService } from "./features/servers/service/revisions.service.j
 import { OAuthService } from "./features/oauth/service/oauth.service.js";
 import { JobsService } from "./features/jobs/service/jobs.service.js";
 import { stdioProviderPool } from "./features/providers/drivers/stdio-pool.driver.js";
+import { upstreamHttpPool } from "./features/providers/drivers/upstream-http.driver.js";
 
 const log = createScopedLogger("Bootstrap");
 
@@ -84,7 +85,11 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       setTimeout(resolve, 3000).unref();
     });
 
-    void Promise.allSettled([closeHttp, stdioProviderPool.shutdownAll()]).finally(
+    void Promise.allSettled([
+      closeHttp,
+      stdioProviderPool.shutdownAll(),
+      upstreamHttpPool.shutdownAll(),
+    ]).finally(
       () => {
         checkpointAndCloseDatabase();
         process.exit(0);
