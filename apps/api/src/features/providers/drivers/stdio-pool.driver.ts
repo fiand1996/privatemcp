@@ -5,6 +5,7 @@ import type { DiscoveredUpstreamTool } from "@repo/contracts";
 import { CONFIG } from "../../../common/config/index.js";
 import { ForbiddenError } from "../../../common/errors/index.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
+import type { UpstreamToolCallResult } from "./upstream-http.driver.js";
 
 const log = createScopedLogger("StdioProviderPool");
 
@@ -261,11 +262,7 @@ class StdioProviderPoolImpl {
     config: StdioConnectionConfig,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<{
-    content: Array<Record<string, unknown>>;
-    structuredContent?: Record<string, unknown>;
-    isError?: boolean;
-  }> {
+  ): Promise<UpstreamToolCallResult> {
     const entry = await this.getOrSpawn(config);
     this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
     const res = await this.withTimeout(

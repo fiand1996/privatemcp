@@ -212,6 +212,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       path: z.string().describe("Absolute file path to edit"),

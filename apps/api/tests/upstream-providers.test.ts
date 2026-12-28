@@ -605,6 +605,17 @@ await server.connect(transport);
               required: ["active"],
             },
           ],
+          properties: {
+            reason: { type: "string" },
+          },
+          required: ["reason"],
+        },
+        extendedFilter: {
+          allOf: [{ $ref: "#/$defs/Filter" }],
+          properties: {
+            cursor: { type: "string" },
+          },
+          required: ["cursor"],
         },
         node: { $ref: "#/$defs/RecursiveNode" },
       },
@@ -620,10 +631,30 @@ await server.connect(transport);
         priority: 2,
         flag: true,
         filter: { field: "status", limit: 25 },
-        combined: { field: "name", active: true },
+        combined: { field: "name", active: true, reason: "audit" },
+        extendedFilter: { field: "id", cursor: "next_1" },
         node: { id: "root", child: { id: "leaf" } },
       }).success,
       true,
+    );
+    // Sibling required property on nested allOf object must be enforced
+    assert.equal(
+      zodObj.safeParse({
+        target: "single",
+        apiVersion: "v2",
+        priority: 1,
+        combined: { field: "name", active: true },
+      }).success,
+      false,
+    );
+    assert.equal(
+      zodObj.safeParse({
+        target: "single",
+        apiVersion: "v2",
+        priority: 1,
+        extendedFilter: { field: "id" },
+      }).success,
+      false,
     );
     assert.equal(
       zodObj.safeParse({
@@ -667,6 +698,27 @@ await server.connect(transport);
     assert.ok(
       (
         jsonSchemaOut.properties?.combined?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.field,
+    );
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.combined?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.reason,
+    );
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.extendedFilter?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.cursor,
+    );
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.extendedFilter?.properties as
           | Record<string, unknown>
           | undefined
       )?.field,
@@ -735,6 +787,9 @@ await server.connect(transport);
       true,
     );
     assert.equal(rwTools.get("exec_command")?.annotations?.openWorldHint, true);
+    assert.equal(rwTools.get("edit_file")?.annotations?.readOnlyHint, false);
+    assert.equal(rwTools.get("edit_file")?.annotations?.destructiveHint, true);
+    assert.equal(rwTools.get("edit_file")?.annotations?.idempotentHint, false);
     assert.equal(
       rwTools.get("docker_manage")?.annotations?.readOnlyHint,
       false,

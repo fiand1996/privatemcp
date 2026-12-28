@@ -182,7 +182,10 @@ function tryMergeAllOfObjects(
   branches: unknown[],
   rootSchema: JsonSchemaObject,
   seenRefs: Set<string>,
+  siblingSchema?: JsonSchemaObject,
+  depth = 0,
 ): JsonSchemaObject | null {
+  if (depth > MAX_SCHEMA_DEPTH) return null;
   const mergedProps: JsonSchemaObject = {};
   const mergedRequired = new Set<string>();
   let anyObjectProps = false;
@@ -190,7 +193,16 @@ function tryMergeAllOfObjects(
   for (const branch of branches) {
     const resolved = resolveSchemaIfRef(branch, rootSchema, seenRefs);
     if (!resolved) return null;
-    const s = resolved.schema;
+    const s =
+      Array.isArray(resolved.schema.allOf) && resolved.schema.allOf.length > 0
+        ? (tryMergeAllOfObjects(
+            resolved.schema.allOf,
+            rootSchema,
+            resolved.nextSeen,
+            resolved.schema,
+            depth + 1,
+          ) ?? resolved.schema)
+        : resolved.schema;
     const isObj =
       s.type === "object" ||
       (s.type === undefined && isPlainObject(s.properties));
@@ -202,6 +214,18 @@ function tryMergeAllOfObjects(
     }
     if (Array.isArray(s.required)) {
       for (const reqKey of s.required) {
+        if (typeof reqKey === "string") mergedRequired.add(reqKey);
+      }
+    }
+  }
+
+  if (siblingSchema) {
+    if (isPlainObject(siblingSchema.properties)) {
+      anyObjectProps = true;
+      Object.assign(mergedProps, siblingSchema.properties);
+    }
+    if (Array.isArray(siblingSchema.required)) {
+      for (const reqKey of siblingSchema.required) {
         if (typeof reqKey === "string") mergedRequired.add(reqKey);
       }
     }
@@ -279,7 +303,21 @@ function fieldJsonSchemaToZod(
     zodType = hasNull ? unionZod.nullable() : unionZod;
     alreadyNullable = hasNull;
   } else if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-    if (schema.allOf.length === 1) {
+    const mergedObj = tryMergeAllOfObjects(
+      schema.allOf,
+      rootSchema,
+      nextSeen,
+      schema,
+      depth,
+    );
+    if (mergedObj) {
+      zodType = jsonSchemaToZodObjectInternal(
+        mergedObj,
+        rootSchema,
+        nextSeen,
+        depth + 1,
+      );
+    } else if (schema.allOf.length === 1) {
       zodType = fieldJsonSchemaToZod(
         schema.allOf[0],
         rootSchema,
@@ -287,24 +325,10 @@ function fieldJsonSchemaToZod(
         depth + 1,
       );
     } else {
-      const mergedObj = tryMergeAllOfObjects(
-        schema.allOf,
-        rootSchema,
-        nextSeen,
+      const parts = schema.allOf.map((branch) =>
+        fieldJsonSchemaToZod(branch, rootSchema, nextSeen, depth + 1),
       );
-      if (mergedObj) {
-        zodType = jsonSchemaToZodObjectInternal(
-          mergedObj,
-          rootSchema,
-          nextSeen,
-          depth + 1,
-        );
-      } else {
-        const parts = schema.allOf.map((branch) =>
-          fieldJsonSchemaToZod(branch, rootSchema, nextSeen, depth + 1),
-        );
-        zodType = parts.reduce((acc, next) => z.intersection(acc, next));
-      }
+      zodType = parts.reduce((acc, next) => z.intersection(acc, next));
     }
   } else if (Array.isArray(schema.type)) {
     const types = schema.type.filter((t): t is string => typeof t === "string");
@@ -363,20 +387,17 @@ function normalizeRootObjectSchema(
   const nextSeen = resolved ? resolved.nextSeen : seenRefs;
 
   if (Array.isArray(current.allOf) && current.allOf.length > 0) {
-    const merged = tryMergeAllOfObjects(current.allOf, rootSchema, nextSeen);
+    const merged = tryMergeAllOfObjects(
+      current.allOf,
+      rootSchema,
+      nextSeen,
+      current,
+    );
     if (merged) {
       return {
         ...current,
-        properties: {
-          ...(isPlainObject(merged.properties) ? merged.properties : {}),
-          ...(isPlainObject(current.properties) ? current.properties : {}),
-        },
-        required: Array.from(
-          new Set([
-            ...(Array.isArray(merged.required) ? merged.required : []),
-            ...(Array.isArray(current.required) ? current.required : []),
-          ]),
-        ),
+        properties: merged.properties,
+        ...(merged.required ? { required: merged.required } : {}),
       };
     }
   }
@@ -452,7 +473,7 @@ function formatJsonSchemaType(
       .join(" | ");
   } else if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
     formatted =
-      schema.allOf.length === 1
+      schema.allOf.length === 1 && !isPlainObject(schema.properties)
         ? formatJsonSchemaType(schema.allOf[0], rootSchema, nextSeen, depth + 1)
         : "object";
   } else if (Array.isArray(schema.type)) {
