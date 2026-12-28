@@ -89,4 +89,8 @@ pnpm dev
 pnpm lint && pnpm --filter @repo/contracts build && pnpm --filter web build && pnpm --filter api build && pnpm --filter api test
 ```
 
-See [AGENTS.md](./AGENTS.md) for engineering conventions and [docs/ROADMAP.md](./docs/ROADMAP.md) for architecture notes and phase status.
+See [AGENTS.md](./AGENTS.md) for engineering conventions, [docs/ROADMAP.md](./docs/ROADMAP.md) for architecture notes and phase status, and [SECURITY.md](./SECURITY.md) for security reporting guidelines.
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
