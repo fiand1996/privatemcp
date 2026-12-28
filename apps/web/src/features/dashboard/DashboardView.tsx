@@ -2,23 +2,31 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Activity,
+  AlertOctagon,
+  AlertTriangle,
   ArrowUpRight,
   Blocks,
   Check,
   Copy,
   Globe,
+  Info,
   KeyRound,
   LayoutDashboard,
   RefreshCw,
   Route,
+  ServerOff,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
   Wrench,
 } from "lucide-react";
 import {
   AuditStatus,
+  DashboardAttentionKind,
+  DashboardAttentionSeverity,
   SseEventType,
   type AuditLogEntry,
+  type DashboardAttentionItem,
   type DashboardSummary,
 } from "@repo/contracts";
 import { apiRequest } from "../../common/lib/api-client";
@@ -32,6 +40,49 @@ import { Skeleton } from "../../common/components/ui/Skeleton";
 import { cn, formatRelativeTime } from "../../common/lib/utils";
 
 type SummaryTab = "audit" | "tools";
+
+const ATTENTION_PREVIEW_LIMIT = 6;
+
+function getAttentionActionLabel(kind: DashboardAttentionKind): string {
+  switch (kind) {
+    case DashboardAttentionKind.PROVIDER_OAUTH_EXPIRED:
+    case DashboardAttentionKind.PROVIDER_OAUTH_ERROR:
+      return "Reconnect";
+    case DashboardAttentionKind.PROVIDER_OAUTH_PENDING:
+      return "Authorize";
+    case DashboardAttentionKind.PROVIDER_TOOL_DRIFT:
+    case DashboardAttentionKind.PROVIDER_TOOLS_PENDING:
+      return "Review";
+    case DashboardAttentionKind.API_KEY_EXPIRING:
+      return "Manage keys";
+    case DashboardAttentionKind.SERVER_OFFLINE:
+      return "Check host";
+    default:
+      return "Inspect";
+  }
+}
+
+function getAttentionIcon(item: DashboardAttentionItem) {
+  switch (item.kind) {
+    case DashboardAttentionKind.PROVIDER_OAUTH_EXPIRED:
+    case DashboardAttentionKind.PROVIDER_OAUTH_ERROR:
+    case DashboardAttentionKind.PROVIDER_OAUTH_PENDING:
+      return ShieldAlert;
+    case DashboardAttentionKind.SERVER_OFFLINE:
+      return ServerOff;
+    case DashboardAttentionKind.API_KEY_EXPIRING:
+      return KeyRound;
+    case DashboardAttentionKind.PROVIDER_TOOL_DRIFT:
+    case DashboardAttentionKind.PROVIDER_TOOLS_PENDING:
+      return Wrench;
+    default:
+      return item.severity === DashboardAttentionSeverity.DANGER
+        ? AlertOctagon
+        : item.severity === DashboardAttentionSeverity.WARNING
+          ? AlertTriangle
+          : Info;
+  }
+}
 
 function DonutGauge({
   percentage,
@@ -100,6 +151,7 @@ export function DashboardView() {
   const [refreshing, setRefreshing] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<SummaryTab>("audit");
+  const [showAllAttention, setShowAllAttention] = useState(false);
 
   const loadSummary = useCallback(
     async (withSpinner = false) => {
@@ -188,6 +240,22 @@ export function DashboardView() {
     if (!summary || summary.audit.total === 0) return 100;
     return Math.round((summary.audit.success / summary.audit.total) * 100);
   }, [summary]);
+
+  const attentionSummary = useMemo(() => {
+    const items = summary?.attention ?? [];
+    let danger = 0;
+    let warning = 0;
+    let info = 0;
+    for (const item of items) {
+      if (item.severity === DashboardAttentionSeverity.DANGER) danger += 1;
+      else if (item.severity === DashboardAttentionSeverity.WARNING) warning += 1;
+      else info += 1;
+    }
+    const visible = showAllAttention
+      ? items
+      : items.slice(0, ATTENTION_PREVIEW_LIMIT);
+    return { items, visible, danger, warning, info };
+  }, [summary?.attention, showAllAttention]);
 
   return (
     <div className="max-w-6xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
@@ -330,6 +398,126 @@ export function DashboardView() {
             </p>
           </Card>
         </div>
+      )}
+
+      {/* Needs Attention Actionable Alerts Card */}
+      {attentionSummary.items.length > 0 && (
+        <Card
+          className={cn(
+            "p-4 space-y-3 border",
+            attentionSummary.danger > 0
+              ? "border-danger-border"
+              : attentionSummary.warning > 0
+                ? "border-warning-border"
+                : "border-info-border",
+          )}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={cn(
+                  "h-8 w-8 rounded-xl flex items-center justify-center shrink-0",
+                  attentionSummary.danger > 0
+                    ? "bg-danger-subtle text-danger"
+                    : attentionSummary.warning > 0
+                      ? "bg-warning-subtle text-warning"
+                      : "bg-info-subtle text-info",
+                )}
+              >
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-content-primary">
+                    Needs Attention
+                  </h2>
+                  {attentionSummary.danger > 0 && (
+                    <Badge variant="danger">
+                      {attentionSummary.danger} critical
+                    </Badge>
+                  )}
+                  {attentionSummary.warning > 0 && (
+                    <Badge variant="warning">
+                      {attentionSummary.warning} warning
+                    </Badge>
+                  )}
+                  {attentionSummary.info > 0 && (
+                    <Badge variant="info">{attentionSummary.info} review</Badge>
+                  )}
+                </div>
+                <p className="text-xs text-content-muted">
+                  Active issues across providers, hosts, and expiring
+                  credentials.
+                </p>
+              </div>
+            </div>
+
+            {attentionSummary.items.length > ATTENTION_PREVIEW_LIMIT && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowAllAttention((prev) => !prev)}
+              >
+                {showAllAttention
+                  ? "Show less"
+                  : `Show all (${attentionSummary.items.length})`}
+              </Button>
+            )}
+          </div>
+
+          <div className="divide-y divide-border-subtle overflow-hidden rounded-2xl border border-border-subtle bg-canvas/60">
+            {attentionSummary.visible.map((item) => {
+              const Icon = getAttentionIcon(item);
+              const badgeVariant =
+                item.severity === DashboardAttentionSeverity.DANGER
+                  ? "danger"
+                  : item.severity === DashboardAttentionSeverity.WARNING
+                    ? "warning"
+                    : "info";
+              const iconClass =
+                item.severity === DashboardAttentionSeverity.DANGER
+                  ? "bg-danger-subtle text-danger border border-danger-border"
+                  : item.severity === DashboardAttentionSeverity.WARNING
+                    ? "bg-warning-subtle text-warning border border-warning-border"
+                    : "bg-info-subtle text-info border border-info-border";
+
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigate(item.targetPath)}
+                  className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-hover/60 cursor-pointer"
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div
+                      className={cn(
+                        "mt-0.5 h-7 w-7 rounded-lg flex items-center justify-center shrink-0",
+                        iconClass,
+                      )}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-content-primary truncate">
+                          {item.title}
+                        </span>
+                        <Badge variant={badgeVariant}>{item.severity}</Badge>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-content-muted line-clamp-1">
+                        {item.detail}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 shrink-0 text-xs font-semibold text-accent">
+                    <span>{getAttentionActionLabel(item.kind)}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </Card>
       )}
 
       {/* Quick-Connect MCP Endpoints Bar */}

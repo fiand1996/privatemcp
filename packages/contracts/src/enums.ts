@@ -309,3 +309,37 @@ export const UI_DENSITIES = [
   UiDensity.COMFORTABLE,
   UiDensity.COMPACT,
 ] as const;
+
+export enum DashboardAttentionKind {
+  PROVIDER_TOOL_DRIFT = "provider_tool_drift",
+  PROVIDER_TOOLS_PENDING = "provider_tools_pending",
+  PROVIDER_OAUTH_EXPIRED = "provider_oauth_expired",
+  PROVIDER_OAUTH_ERROR = "provider_oauth_error",
+  PROVIDER_OAUTH_PENDING = "provider_oauth_pending",
+  PROVIDER_ERROR = "provider_error",
+  SERVER_OFFLINE = "server_offline",
+  API_KEY_EXPIRING = "api_key_expiring",
+}
+
+export const DASHBOARD_ATTENTION_KINDS = [
+  DashboardAttentionKind.PROVIDER_TOOL_DRIFT,
+  DashboardAttentionKind.PROVIDER_TOOLS_PENDING,
+  DashboardAttentionKind.PROVIDER_OAUTH_EXPIRED,
+  DashboardAttentionKind.PROVIDER_OAUTH_ERROR,
+  DashboardAttentionKind.PROVIDER_OAUTH_PENDING,
+  DashboardAttentionKind.PROVIDER_ERROR,
+  DashboardAttentionKind.SERVER_OFFLINE,
+  DashboardAttentionKind.API_KEY_EXPIRING,
+] as const;
+
+export enum DashboardAttentionSeverity {
+  DANGER = "danger",
+  WARNING = "warning",
+  INFO = "info",
+}
+
+export const DASHBOARD_ATTENTION_SEVERITIES = [
+  DashboardAttentionSeverity.DANGER,
+  DashboardAttentionSeverity.WARNING,
+  DashboardAttentionSeverity.INFO,
+] as const;

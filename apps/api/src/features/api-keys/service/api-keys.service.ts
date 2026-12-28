@@ -317,4 +317,51 @@ export class ApiKeysService {
     ).length;
     return { active, total: rows.length };
   }
+
+  static listExpiringWithin(
+    windowMs: number,
+    user?: UserProfile,
+  ): Array<{ id: string; name: string; expiresAt: number; createdAt: number }> {
+    const now = Date.now();
+    const cutoff = now + windowMs;
+    const rows =
+      user && user.role !== UserRole.ADMIN
+        ? db
+            .select({
+              id: apiKeys.id,
+              name: apiKeys.name,
+              expiresAt: apiKeys.expiresAt,
+              revokedAt: apiKeys.revokedAt,
+              createdAt: apiKeys.createdAt,
+            })
+            .from(apiKeys)
+            .where(eq(apiKeys.userId, user.id))
+            .all()
+        : db
+            .select({
+              id: apiKeys.id,
+              name: apiKeys.name,
+              expiresAt: apiKeys.expiresAt,
+              revokedAt: apiKeys.revokedAt,
+              createdAt: apiKeys.createdAt,
+            })
+            .from(apiKeys)
+            .all();
+
+    return rows
+      .filter(
+        (r): r is typeof r & { expiresAt: number } =>
+          r.revokedAt === null &&
+          r.expiresAt !== null &&
+          r.expiresAt > now &&
+          r.expiresAt <= cutoff,
+      )
+      .sort((a, b) => a.expiresAt - b.expiresAt)
+      .map(({ id, name, expiresAt, createdAt }) => ({
+        id,
+        name,
+        expiresAt,
+        createdAt,
+      }));
+  }
 }
