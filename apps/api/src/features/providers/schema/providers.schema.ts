@@ -46,6 +46,9 @@ export const mcpProviders = sqliteTable(
       .notNull()
       .default(ToolPrefixMode.AUTO),
     toolPrefix: text("tool_prefix").notNull(),
+    autoEnableNewTools: integer("auto_enable_new_tools", { mode: "boolean" })
+      .notNull()
+      .default(true),
     cachedToolsJson: text("cached_tools_json").notNull().default("[]"),
     toolPoliciesJson: text("tool_policies_json").notNull().default("{}"),
     status: text("status", { enum: PROVIDER_STATUSES })

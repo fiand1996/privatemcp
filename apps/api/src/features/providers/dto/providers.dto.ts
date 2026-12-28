@@ -47,6 +47,7 @@ export const createUpstreamProviderSchema = z
       .regex(SLUG_RE, "Tool prefix must contain only a-z, 0-9, -, _")
       .max(32)
       .optional(),
+    autoEnableNewTools: z.boolean().optional().default(true),
   })
   .superRefine((val, ctx) => {
     if (val.transport === UpstreamTransport.STDIO) {
@@ -95,6 +96,7 @@ export const updateUpstreamProviderSchema = z.object({
     .regex(SLUG_RE, "Tool prefix must contain only a-z, 0-9, -, _")
     .max(32)
     .optional(),
+  autoEnableNewTools: z.boolean().optional(),
 });
 
 export const updateProviderToolPoliciesSchema = z.object({
@@ -108,6 +110,19 @@ export const updateProviderToolPoliciesSchema = z.object({
   ),
 });
 
+export const approveProviderToolsSchema = z
+  .object({
+    toolNames: z.array(z.string().min(1)).optional(),
+    approveAll: z.boolean().optional(),
+    enable: z.boolean().optional().default(true),
+  })
+  .refine(
+    (val) =>
+      Boolean(val.approveAll) ||
+      Boolean(val.toolNames && val.toolNames.length > 0),
+    { message: "Specify toolNames or set approveAll: true" },
+  );
+
 export type CreateUpstreamProviderDto = z.infer<
   typeof createUpstreamProviderSchema
 >;
@@ -116,4 +131,7 @@ export type UpdateUpstreamProviderDto = z.infer<
 >;
 export type UpdateProviderToolPoliciesDto = z.infer<
   typeof updateProviderToolPoliciesSchema
+>;
+export type ApproveProviderToolsDto = z.infer<
+  typeof approveProviderToolsSchema
 >;

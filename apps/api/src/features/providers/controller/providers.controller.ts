@@ -4,6 +4,7 @@ import { CONFIG } from "../../../common/config/index.js";
 import { AuditService } from "../../audit/service/audit.service.js";
 import { McpService } from "../../mcp/service/mcp.service.js";
 import {
+  approveProviderToolsSchema,
   createUpstreamProviderSchema,
   updateProviderToolPoliciesSchema,
   updateUpstreamProviderSchema,
@@ -52,6 +53,7 @@ export class ProvidersController {
           url: created.url,
           command: created.command,
           allowPrivateNetwork: created.allowPrivateNetwork,
+          autoEnableNewTools: created.autoEnableNewTools,
         },
       });
       res.status(201).json(created);
@@ -98,6 +100,8 @@ export class ProvidersController {
         auditDetails.prefixMode = input.prefixMode;
       if (input.toolPrefix !== undefined)
         auditDetails.toolPrefix = input.toolPrefix;
+      if (input.autoEnableNewTools !== undefined)
+        auditDetails.autoEnableNewTools = input.autoEnableNewTools;
       if (input.authSecret !== undefined)
         auditDetails.authSecretUpdated = true;
       if (input.customHeaders !== undefined)
@@ -146,7 +150,7 @@ export class ProvidersController {
   ): Promise<void> {
     try {
       const id = String(req.params.id);
-      const result = await ProvidersService.syncTools(id);
+      const result = await ProvidersService.syncTools(id, req.dashboardUser);
       AuditService.recordAdminMutation({
         actor: req.dashboardUser,
         action: "provider.synced",
@@ -161,6 +165,9 @@ export class ProvidersController {
         details: {
           ok: result.ok,
           discoveredCount: result.discoveredCount,
+          newToolCount: result.newToolCount,
+          driftedCount: result.driftedTools.length,
+          removedToolCount: result.removedToolCount,
           latencyMs: result.latencyMs,
           error: result.error,
         },
@@ -187,6 +194,32 @@ export class ProvidersController {
         details: { updatedToolCount: Object.keys(input.policies).length },
       });
       res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static approveTools(req: Request, res: Response, next: NextFunction): void {
+    try {
+      const input = approveProviderToolsSchema.parse(req.body);
+      const result = ProvidersService.approveTools(
+        String(req.params.id),
+        input,
+      );
+      AuditService.recordAdminMutation({
+        actor: req.dashboardUser,
+        action: "provider.tools.approved",
+        targetType: "provider",
+        targetId: result.provider.id,
+        providerId: result.provider.slug,
+        details: {
+          approvedTools: result.approvedTools,
+          approvedCount: result.approvedTools.length,
+          approveAll: Boolean(input.approveAll),
+          enable: input.enable,
+        },
+      });
+      res.json(result.provider);
     } catch (err) {
       next(err);
     }

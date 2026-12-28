@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { desc, eq } from "drizzle-orm";
 import {
@@ -9,18 +10,23 @@ import {
   McpScope,
   ProviderStatus,
   SseEventType,
+  ToolDriftChangeKind,
   ToolPrefixMode,
   UpstreamAuthType,
+  UpstreamToolReviewStatus,
   UpstreamTransport,
   type DiscoveredUpstreamTool,
   type McpModuleDescriptor,
   type McpToolDescriptor,
   type McpToolRisk,
   type SyncProviderResult,
+  type SyncProviderToolDriftSummary,
   type UpstreamProviderDetail,
   type UpstreamProviderRecord,
   type UpstreamProviderToolItem,
+  type UpstreamToolDriftInfo,
   type UpstreamToolPolicy,
+  type UserProfile,
 } from "@repo/contracts";
 import { db } from "../../../common/db/index.js";
 import { CONFIG } from "../../../common/config/index.js";
@@ -60,6 +66,7 @@ import {
   type StdioConnectionConfig,
 } from "../drivers/stdio-pool.driver.js";
 import type {
+  ApproveProviderToolsDto,
   CreateUpstreamProviderDto,
   UpdateProviderToolPoliciesDto,
   UpdateUpstreamProviderDto,
@@ -83,12 +90,93 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-function defaultPolicyForTool(tool: DiscoveredUpstreamTool): UpstreamToolPolicy {
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeToolFingerprint(tool: DiscoveredUpstreamTool): string {
+  const payload = {
+    title: tool.title ?? "",
+    description: tool.description ?? "",
+    inputSchema: canonicalizeValue(tool.inputSchema ?? {}),
+    annotations: canonicalizeValue(tool.annotations ?? {}),
+  };
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+}
+
+function detectToolDriftFields(
+  baseline: {
+    title?: string;
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+    annotations?: DiscoveredUpstreamTool["annotations"];
+  },
+  current: DiscoveredUpstreamTool,
+): ToolDriftChangeKind[] {
+  const changed: ToolDriftChangeKind[] = [];
+  if ((baseline.title ?? "") !== (current.title ?? "")) {
+    changed.push(ToolDriftChangeKind.TITLE);
+  }
+  if ((baseline.description ?? "") !== (current.description ?? "")) {
+    changed.push(ToolDriftChangeKind.DESCRIPTION);
+  }
+  if (
+    JSON.stringify(canonicalizeValue(baseline.inputSchema ?? {})) !==
+    JSON.stringify(canonicalizeValue(current.inputSchema ?? {}))
+  ) {
+    changed.push(ToolDriftChangeKind.INPUT_SCHEMA);
+  }
+  if (
+    JSON.stringify(canonicalizeValue(baseline.annotations ?? {})) !==
+    JSON.stringify(canonicalizeValue(current.annotations ?? {}))
+  ) {
+    changed.push(ToolDriftChangeKind.ANNOTATIONS);
+  }
+  if (changed.length === 0) {
+    changed.push(ToolDriftChangeKind.INPUT_SCHEMA);
+  }
+  return changed;
+}
+
+function resolveReviewStatus(policy: UpstreamToolPolicy): UpstreamToolReviewStatus {
+  if (policy.reviewStatus) {
+    return policy.reviewStatus;
+  }
+  if (policy.drift) {
+    return UpstreamToolReviewStatus.DRIFTED;
+  }
+  return UpstreamToolReviewStatus.APPROVED;
+}
+
+function defaultPolicyForTool(
+  tool: DiscoveredUpstreamTool,
+  autoEnableNewTools = true,
+): UpstreamToolPolicy {
   const isReadOnly = tool.annotations?.readOnlyHint === true;
   return {
-    enabled: true,
+    enabled: autoEnableNewTools,
     requiredScope: isReadOnly ? McpScope.READ : McpScope.WRITE,
     readonlyAllowed: isReadOnly,
+    reviewStatus: autoEnableNewTools
+      ? UpstreamToolReviewStatus.APPROVED
+      : UpstreamToolReviewStatus.PENDING_APPROVAL,
+    drift: null,
   };
 }
 
@@ -215,21 +303,29 @@ function buildToolItems(
   );
 
   return discovered.map((tool) => {
-    const policy = policies[tool.name] ?? defaultPolicyForTool(tool);
+    const policy =
+      policies[tool.name] ?? defaultPolicyForTool(tool, row.autoEnableNewTools);
     const exposedName = resolveExposedName(
       tool.name,
       row.toolPrefix,
       row.prefixMode,
       usedToolNames,
     );
+    const fingerprint = computeToolFingerprint(tool);
+    const reviewStatus = resolveReviewStatus(policy);
     return {
       originalName: tool.name,
       exposedName,
       title: tool.title || tool.name,
       description: tool.description || "",
       parameters: jsonSchemaToToolParameters(tool.inputSchema),
+      inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+      annotations: tool.annotations,
       readOnlyHint: tool.annotations?.readOnlyHint === true,
       destructiveHint: tool.annotations?.destructiveHint === true,
+      fingerprint,
+      reviewStatus,
+      drift: policy.drift ?? null,
       policy,
     };
   });
@@ -239,6 +335,12 @@ function toProviderRecord(row: ProviderRow): UpstreamProviderRecord {
   const tools = buildToolItems(row);
   const enabledTools = tools.filter((t) => t.policy.enabled);
   const readonlyTools = enabledTools.filter((t) => t.policy.readonlyAllowed);
+  const pendingTools = tools.filter(
+    (t) => t.reviewStatus === UpstreamToolReviewStatus.PENDING_APPROVAL,
+  );
+  const driftedTools = tools.filter(
+    (t) => t.reviewStatus === UpstreamToolReviewStatus.DRIFTED,
+  );
 
   return {
     id: row.id,
@@ -261,12 +363,15 @@ function toProviderRecord(row: ProviderRow): UpstreamProviderRecord {
     idleTimeoutMs: row.idleTimeoutMs,
     prefixMode: row.prefixMode,
     toolPrefix: row.toolPrefix,
+    autoEnableNewTools: row.autoEnableNewTools,
     status: row.status,
     lastError: row.lastError,
     lastSyncedAt: row.lastSyncedAt,
     toolCount: tools.length,
     enabledToolCount: enabledTools.length,
     readonlyToolCount: readonlyTools.length,
+    pendingToolCount: pendingTools.length,
+    driftedToolCount: driftedTools.length,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -347,7 +452,9 @@ class UpstreamMcpProvider implements McpProvider {
 
     return discovered
       .map((tool) => {
-        const policy = policies[tool.name] ?? defaultPolicyForTool(tool);
+        const policy =
+          policies[tool.name] ??
+          defaultPolicyForTool(tool, this.row.autoEnableNewTools);
         if (!policy.enabled) return null;
         const exposedName = resolveExposedName(
           tool.name,
@@ -390,7 +497,9 @@ class UpstreamMcpProvider implements McpProvider {
     let mountedTools = 0;
 
     for (const tool of discovered) {
-      const policy = policies[tool.name] ?? defaultPolicyForTool(tool);
+      const policy =
+        policies[tool.name] ??
+        defaultPolicyForTool(tool, this.row.autoEnableNewTools);
       if (!policy.enabled) continue;
       if (readonlyEndpoint && !policy.readonlyAllowed) continue;
 
@@ -667,6 +776,7 @@ export class ProvidersService {
               : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS),
           prefixMode: input.prefixMode ?? ToolPrefixMode.AUTO,
           toolPrefix: input.toolPrefix || input.slug,
+          autoEnableNewTools: input.autoEnableNewTools ?? true,
           cachedToolsJson: "[]",
           toolPoliciesJson: "{}",
           status: ProviderStatus.UNKNOWN,
@@ -792,6 +902,8 @@ export class ProvidersService {
           idleTimeoutMs: input.idleTimeoutMs ?? existing.idleTimeoutMs,
           prefixMode: input.prefixMode ?? existing.prefixMode,
           toolPrefix: input.toolPrefix ?? existing.toolPrefix,
+          autoEnableNewTools:
+            input.autoEnableNewTools ?? existing.autoEnableNewTools,
           updatedAt: now,
         })
         .where(eq(mcpProviders.id, id))
@@ -841,7 +953,10 @@ export class ProvidersService {
     });
   }
 
-  static async syncTools(id: string): Promise<SyncProviderResult> {
+  static async syncTools(
+    id: string,
+    actor?: UserProfile,
+  ): Promise<SyncProviderResult> {
     const row = db
       .select()
       .from(mcpProviders)
@@ -858,17 +973,133 @@ export class ProvidersService {
           ? await stdioProviderPool.discoverTools(buildStdioConfig(row))
           : await UpstreamHttpDriver.discoverTools(buildHttpConfig(row));
 
+      const previousTools = safeJsonParse<DiscoveredUpstreamTool[]>(
+        row.cachedToolsJson,
+        [],
+      );
+      const prevToolMap = new Map(previousTools.map((t) => [t.name, t]));
       const existingPolicies = safeJsonParse<Record<string, UpstreamToolPolicy>>(
         row.toolPoliciesJson,
         {},
       );
+      const now = Date.now();
       const mergedPolicies: Record<string, UpstreamToolPolicy> = {};
+      const driftedTools: SyncProviderToolDriftSummary[] = [];
+      const newlyDriftedForAudit: SyncProviderToolDriftSummary[] = [];
+      let newToolCount = 0;
+
       for (const tool of discovered) {
-        mergedPolicies[tool.name] =
-          existingPolicies[tool.name] ?? defaultPolicyForTool(tool);
+        const currentFp = computeToolFingerprint(tool);
+        const existingPolicy = existingPolicies[tool.name];
+        const prevTool = prevToolMap.get(tool.name);
+
+        if (!existingPolicy && !prevTool) {
+          newToolCount += 1;
+          const base = defaultPolicyForTool(tool, row.autoEnableNewTools);
+          mergedPolicies[tool.name] = row.autoEnableNewTools
+            ? {
+                ...base,
+                approvedFingerprint: currentFp,
+                approvedAt: now,
+                drift: null,
+              }
+            : {
+                ...base,
+                approvedFingerprint: undefined,
+                approvedAt: undefined,
+                drift: null,
+              };
+          continue;
+        }
+
+        const prevPolicy =
+          existingPolicy ?? defaultPolicyForTool(tool, row.autoEnableNewTools);
+        const prevStatus = resolveReviewStatus(prevPolicy);
+
+        // Tools awaiting initial approval stay pending until an admin approves them
+        if (
+          prevStatus === UpstreamToolReviewStatus.PENDING_APPROVAL &&
+          !prevPolicy.approvedFingerprint
+        ) {
+          mergedPolicies[tool.name] = {
+            ...prevPolicy,
+            reviewStatus: UpstreamToolReviewStatus.PENDING_APPROVAL,
+            drift: null,
+          };
+          continue;
+        }
+
+        const baselineFp =
+          prevPolicy.approvedFingerprint ??
+          (prevTool ? computeToolFingerprint(prevTool) : currentFp);
+
+        if (currentFp === baselineFp) {
+          mergedPolicies[tool.name] = {
+            ...prevPolicy,
+            reviewStatus: UpstreamToolReviewStatus.APPROVED,
+            approvedFingerprint: baselineFp,
+            approvedAt: prevPolicy.approvedAt ?? now,
+            drift: null,
+          };
+          continue;
+        }
+
+        // Tool definition drifted relative to the last approved fingerprint
+        const isNewDrift =
+          !prevPolicy.drift || prevPolicy.drift.currentFingerprint !== currentFp;
+
+        const baselineSnapshot = prevPolicy.drift
+          ? {
+              title: prevPolicy.drift.previousTitle,
+              description: prevPolicy.drift.previousDescription,
+              inputSchema: prevPolicy.drift.previousInputSchema,
+              annotations: prevPolicy.drift.previousAnnotations,
+            }
+          : {
+              title: prevTool?.title,
+              description: prevTool?.description,
+              inputSchema: prevTool?.inputSchema,
+              annotations: prevTool?.annotations,
+            };
+
+        const driftInfo: UpstreamToolDriftInfo = isNewDrift
+          ? {
+              previousFingerprint: baselineFp,
+              currentFingerprint: currentFp,
+              changedFields: detectToolDriftFields(baselineSnapshot, tool),
+              detectedAt: now,
+              previousTitle: baselineSnapshot.title,
+              previousDescription: baselineSnapshot.description,
+              previousAnnotations: baselineSnapshot.annotations,
+              previousInputSchema: baselineSnapshot.inputSchema,
+            }
+          : prevPolicy.drift!;
+
+        const shouldPause = !row.autoEnableNewTools;
+        const summary: SyncProviderToolDriftSummary = {
+          toolName: tool.name,
+          changedFields: driftInfo.changedFields,
+          paused: shouldPause,
+        };
+        driftedTools.push(summary);
+        if (isNewDrift) {
+          newlyDriftedForAudit.push(summary);
+        }
+
+        mergedPolicies[tool.name] = {
+          ...prevPolicy,
+          enabled: shouldPause ? false : prevPolicy.enabled,
+          reviewStatus: UpstreamToolReviewStatus.DRIFTED,
+          approvedFingerprint: baselineFp,
+          drift: driftInfo,
+        };
       }
 
-      const now = Date.now();
+      const discoveredNames = new Set(discovered.map((t) => t.name));
+      const removedToolCount = previousTools.filter(
+        (t) => !discoveredNames.has(t.name),
+      ).length;
+
       const updated = db.transaction((tx) => {
         tx.update(mcpProviders)
           .set({
@@ -889,17 +1120,38 @@ export class ProvidersService {
           .get()!;
       });
 
+      if (newlyDriftedForAudit.length > 0) {
+        AuditService.recordAdminMutation({
+          actor,
+          action: "provider.tool_drift",
+          targetType: "provider",
+          targetId: updated.id,
+          providerId: updated.slug,
+          details: {
+            driftedCount: newlyDriftedForAudit.length,
+            pausedCount: newlyDriftedForAudit.filter((d) => d.paused).length,
+            autoEnableNewTools: updated.autoEnableNewTools,
+            driftedTools: newlyDriftedForAudit,
+          },
+        });
+      }
+
       sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {
         id: updated.id,
         slug: updated.slug,
         status: updated.status,
         action: "synced",
+        newToolCount,
+        driftedCount: driftedTools.length,
       });
 
       return {
         ok: true,
         provider: toProviderDetail(updated),
         discoveredCount: discovered.length,
+        newToolCount,
+        driftedTools,
+        removedToolCount,
         latencyMs: Date.now() - started,
       };
     } catch (err: unknown) {
@@ -933,6 +1185,9 @@ export class ProvidersService {
         ok: false,
         provider: toProviderDetail(updated),
         discoveredCount: 0,
+        newToolCount: 0,
+        driftedTools: [],
+        removedToolCount: 0,
         latencyMs: Date.now() - started,
         error: message,
       };
@@ -952,16 +1207,54 @@ export class ProvidersService {
       throw new NotFoundError(`Upstream provider '${id}' not found`);
     }
 
+    const discovered = safeJsonParse<DiscoveredUpstreamTool[]>(
+      existing.cachedToolsJson,
+      [],
+    );
+    const toolMap = new Map(discovered.map((t) => [t.name, t]));
     const currentPolicies = safeJsonParse<Record<string, UpstreamToolPolicy>>(
       existing.toolPoliciesJson,
       {},
     );
+    const now = Date.now();
     const nextPolicies: Record<string, UpstreamToolPolicy> = {
       ...currentPolicies,
-      ...input.policies,
     };
 
-    const now = Date.now();
+    for (const [toolName, nextPatch] of Object.entries(input.policies)) {
+      const prev = currentPolicies[toolName];
+      const tool = toolMap.get(toolName);
+      const prevStatus = prev
+        ? resolveReviewStatus(prev)
+        : UpstreamToolReviewStatus.APPROVED;
+
+      // Manually enabling a pending tool approves its current definition;
+      // drifted tools remain flagged until explicitly approved via approveTools().
+      if (
+        prevStatus === UpstreamToolReviewStatus.PENDING_APPROVAL &&
+        nextPatch.enabled &&
+        tool
+      ) {
+        nextPolicies[toolName] = {
+          ...(prev ?? {}),
+          enabled: nextPatch.enabled,
+          requiredScope: nextPatch.requiredScope,
+          readonlyAllowed: nextPatch.readonlyAllowed,
+          reviewStatus: UpstreamToolReviewStatus.APPROVED,
+          approvedFingerprint: computeToolFingerprint(tool),
+          approvedAt: now,
+          drift: null,
+        };
+      } else {
+        nextPolicies[toolName] = {
+          ...(prev ?? {}),
+          enabled: nextPatch.enabled,
+          requiredScope: nextPatch.requiredScope,
+          readonlyAllowed: nextPatch.readonlyAllowed,
+        };
+      }
+    }
+
     const updated = db.transaction((tx) => {
       tx.update(mcpProviders)
         .set({
@@ -985,5 +1278,86 @@ export class ProvidersService {
     });
 
     return toProviderDetail(updated);
+  }
+
+  static approveTools(
+    id: string,
+    input: ApproveProviderToolsDto,
+  ): { provider: UpstreamProviderDetail; approvedTools: string[] } {
+    const existing = db
+      .select()
+      .from(mcpProviders)
+      .where(eq(mcpProviders.id, id))
+      .get();
+    if (!existing) {
+      throw new NotFoundError(`Upstream provider '${id}' not found`);
+    }
+
+    const discovered = safeJsonParse<DiscoveredUpstreamTool[]>(
+      existing.cachedToolsJson,
+      [],
+    );
+    const currentPolicies = safeJsonParse<Record<string, UpstreamToolPolicy>>(
+      existing.toolPoliciesJson,
+      {},
+    );
+    const requestedSet = new Set(input.toolNames ?? []);
+    const shouldEnable = input.enable !== false;
+    const now = Date.now();
+    const nextPolicies: Record<string, UpstreamToolPolicy> = {
+      ...currentPolicies,
+    };
+    const approvedTools: string[] = [];
+
+    for (const tool of discovered) {
+      const prev =
+        currentPolicies[tool.name] ??
+        defaultPolicyForTool(tool, existing.autoEnableNewTools);
+      const status = resolveReviewStatus(prev);
+      const isTarget =
+        requestedSet.has(tool.name) ||
+        (Boolean(input.approveAll) &&
+          status !== UpstreamToolReviewStatus.APPROVED);
+
+      if (!isTarget) continue;
+
+      nextPolicies[tool.name] = {
+        ...prev,
+        enabled: shouldEnable ? true : prev.enabled,
+        reviewStatus: UpstreamToolReviewStatus.APPROVED,
+        approvedFingerprint: computeToolFingerprint(tool),
+        approvedAt: now,
+        drift: null,
+      };
+      approvedTools.push(tool.name);
+    }
+
+    const updated = db.transaction((tx) => {
+      tx.update(mcpProviders)
+        .set({
+          toolPoliciesJson: JSON.stringify(nextPolicies),
+          updatedAt: now,
+        })
+        .where(eq(mcpProviders.id, id))
+        .run();
+
+      return tx
+        .select()
+        .from(mcpProviders)
+        .where(eq(mcpProviders.id, id))
+        .get()!;
+    });
+
+    sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {
+      id: updated.id,
+      slug: updated.slug,
+      action: "tools_approved",
+      approvedCount: approvedTools.length,
+    });
+
+    return {
+      provider: toProviderDetail(updated),
+      approvedTools,
+    };
   }
 }

@@ -36,3 +36,8 @@ providersRouter.patch(
   requireRole([UserRole.ADMIN]),
   ProvidersController.updateTools,
 );
+providersRouter.post(
+  "/:id/tools/approve",
+  requireRole([UserRole.ADMIN]),
+  ProvidersController.approveTools,
+);

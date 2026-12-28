@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowUpRight,
   Blocks,
   CheckCircle2,
+  Clock,
   Edit3,
   Globe,
   Plus,
@@ -130,6 +132,7 @@ export function ProvidersView() {
     ToolPrefixMode.AUTO,
   );
   const [toolPrefix, setToolPrefix] = useState("");
+  const [autoEnableNewTools, setAutoEnableNewTools] = useState(true);
   const [timeoutMs, setTimeoutMs] = useState("30000");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -179,6 +182,7 @@ export function ProvidersView() {
     setEnvText("");
     setPrefixMode(ToolPrefixMode.AUTO);
     setToolPrefix("");
+    setAutoEnableNewTools(true);
     setTimeoutMs("30000");
     setFormError(null);
     setModalOpen(true);
@@ -203,6 +207,7 @@ export function ProvidersView() {
     setEnvText("");
     setPrefixMode(prov.prefixMode);
     setToolPrefix(prov.toolPrefix);
+    setAutoEnableNewTools(prov.autoEnableNewTools);
     setTimeoutMs(String(prov.timeoutMs));
     setFormError(null);
     setModalOpen(true);
@@ -247,6 +252,7 @@ export function ProvidersView() {
             transport,
             prefixMode,
             toolPrefix: toolPrefix.trim() || editing.slug,
+            autoEnableNewTools,
             timeoutMs: timeoutNum,
             ...(isStdio
               ? {
@@ -284,6 +290,7 @@ export function ProvidersView() {
             transport,
             prefixMode,
             toolPrefix: toolPrefix.trim() || finalSlug,
+            autoEnableNewTools,
             timeoutMs: timeoutNum,
             ...(isStdio
               ? {
@@ -335,9 +342,14 @@ export function ProvidersView() {
       );
       setSyncFeedback((prev) => ({ ...prev, [prov.id]: res }));
       if (res.ok) {
+        const extras: string[] = [];
+        if (res.newToolCount > 0) extras.push(`${res.newToolCount} new`);
+        if (res.driftedTools.length > 0)
+          extras.push(`${res.driftedTools.length} drifted`);
+        const suffix = extras.length > 0 ? ` (${extras.join(", ")})` : "";
         toast.success(
           "Tools synced",
-          `Discovered ${res.discoveredCount} tool(s) from ${prov.name} in ${res.latencyMs}ms.`,
+          `Discovered ${res.discoveredCount} tool(s)${suffix} from ${prov.name} in ${res.latencyMs}ms.`,
         );
       } else {
         toast.error("Sync failed", res.error || "Could not sync upstream tools");
@@ -611,6 +623,21 @@ export function ProvidersView() {
                             <Badge variant={prov.enabled ? "accent" : "default"}>
                               {prov.enabled ? "Enabled" : "Disabled"}
                             </Badge>
+                            {!prov.autoEnableNewTools && (
+                              <Badge variant="outline">Manual approval</Badge>
+                            )}
+                            {prov.driftedToolCount > 0 && (
+                              <Badge variant="warning">
+                                <AlertTriangle className="h-3 w-3" />
+                                {prov.driftedToolCount} drifted
+                              </Badge>
+                            )}
+                            {prov.pendingToolCount > 0 && (
+                              <Badge variant="info">
+                                <Clock className="h-3 w-3" />
+                                {prov.pendingToolCount} pending
+                              </Badge>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -667,7 +694,20 @@ export function ProvidersView() {
                         )}
                         <span className="min-w-0 break-words">
                           {fb?.ok
-                            ? `Synced ${fb.discoveredCount} tool(s) in ${fb.latencyMs}ms.`
+                            ? `Synced ${fb.discoveredCount} tool(s)${
+                                fb.newToolCount > 0 || fb.driftedTools.length > 0
+                                  ? ` (${[
+                                      fb.newToolCount > 0
+                                        ? `${fb.newToolCount} new`
+                                        : null,
+                                      fb.driftedTools.length > 0
+                                        ? `${fb.driftedTools.length} drifted`
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(", ")})`
+                                  : ""
+                              } in ${fb.latencyMs}ms.`
                             : fb?.error || prov.lastError}
                         </span>
                       </div>
@@ -1043,6 +1083,29 @@ export function ProvidersView() {
               value={timeoutMs}
               onChange={(e) => setTimeoutMs(e.target.value)}
             />
+          </div>
+
+          <div className="rounded-2xl border border-border-subtle bg-canvas p-3.5">
+            <label className="flex items-start gap-2.5 text-xs text-content-primary cursor-pointer">
+              <input
+                id="prov-auto-enable"
+                name="autoEnableNewTools"
+                type="checkbox"
+                checked={autoEnableNewTools}
+                onChange={(e) => setAutoEnableNewTools(e.target.checked)}
+                className="mt-0.5 rounded border-border-default accent-accent"
+              />
+              <span>
+                <span className="font-medium">
+                  Auto-enable newly discovered tools
+                </span>
+                <span className="mt-0.5 block text-[11px] text-content-muted">
+                  When unchecked, new tools start disabled (pending approval)
+                  and existing tools whose description, schema, or annotations
+                  change on sync are paused until approved.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="flex items-center justify-end gap-2 border-t border-border-subtle pt-4">

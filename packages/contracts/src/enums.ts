@@ -188,6 +188,32 @@ export const TOOL_PREFIX_MODES = [
   ToolPrefixMode.NEVER,
 ] as const;
 
+export enum UpstreamToolReviewStatus {
+  APPROVED = "approved",
+  PENDING_APPROVAL = "pending_approval",
+  DRIFTED = "drifted",
+}
+
+export const UPSTREAM_TOOL_REVIEW_STATUSES = [
+  UpstreamToolReviewStatus.APPROVED,
+  UpstreamToolReviewStatus.PENDING_APPROVAL,
+  UpstreamToolReviewStatus.DRIFTED,
+] as const;
+
+export enum ToolDriftChangeKind {
+  TITLE = "title",
+  DESCRIPTION = "description",
+  INPUT_SCHEMA = "input_schema",
+  ANNOTATIONS = "annotations",
+}
+
+export const TOOL_DRIFT_CHANGE_KINDS = [
+  ToolDriftChangeKind.TITLE,
+  ToolDriftChangeKind.DESCRIPTION,
+  ToolDriftChangeKind.INPUT_SCHEMA,
+  ToolDriftChangeKind.ANNOTATIONS,
+] as const;
+
 export enum EndpointToolFilterMode {
   ALL = "all",
   ALLOWLIST = "allowlist",
