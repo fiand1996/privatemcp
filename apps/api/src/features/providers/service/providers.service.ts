@@ -282,15 +282,25 @@ function toProviderDetail(row: ProviderRow): UpstreamProviderDetail {
 
 function serializeUpstreamContent(
   content: Array<Record<string, unknown>>,
+  structuredContent?: Record<string, unknown>,
 ): string {
   const textParts = content
     .map((item) => {
       if (item.type === "text" && typeof item.text === "string") {
         return item.text;
       }
+      if (
+        (item.type === "image" || item.type === "audio") &&
+        typeof item.mimeType === "string"
+      ) {
+        return `[${item.type}: ${item.mimeType}]`;
+      }
       return JSON.stringify(item);
     })
     .filter(Boolean);
+  if (textParts.length === 0 && structuredContent !== undefined) {
+    return JSON.stringify(structuredContent);
+  }
   return textParts.join("\n");
 }
 
@@ -435,7 +445,10 @@ class UpstreamMcpProvider implements McpProvider {
                     rawArgs,
                   );
 
-            const preview = serializeUpstreamContent(result.content);
+            const preview = serializeUpstreamContent(
+              result.content,
+              result.structuredContent,
+            );
             AuditService.record({
               category: AuditCategory.TOOL_CALL,
               action: "tool.call",
@@ -463,7 +476,10 @@ class UpstreamMcpProvider implements McpProvider {
             });
 
             return {
-              content: result.content as Array<{ type: "text"; text: string }>,
+              content: result.content as never,
+              ...(result.structuredContent !== undefined
+                ? { structuredContent: result.structuredContent }
+                : {}),
               ...(result.isError ? { isError: true } : {}),
             };
           } catch (err: unknown) {

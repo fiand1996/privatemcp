@@ -5,6 +5,7 @@ import type { DiscoveredUpstreamTool } from "@repo/contracts";
 import { CONFIG } from "../../../common/config/index.js";
 import { ForbiddenError } from "../../../common/errors/index.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
+import type { UpstreamToolCallResult } from "./upstream-http.driver.js";
 
 const log = createScopedLogger("StdioProviderPool");
 
@@ -261,23 +262,34 @@ class StdioProviderPoolImpl {
     config: StdioConnectionConfig,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
+  ): Promise<UpstreamToolCallResult> {
     const entry = await this.getOrSpawn(config);
     this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
     const res = await this.withTimeout(
       entry.client.callTool({ name: toolName, arguments: args }),
       config.timeoutMs,
     );
+    const structuredContent =
+      res.structuredContent &&
+      typeof res.structuredContent === "object" &&
+      !Array.isArray(res.structuredContent)
+        ? (res.structuredContent as Record<string, unknown>)
+        : undefined;
     const content = Array.isArray(res.content)
       ? (res.content as Array<Record<string, unknown>>)
       : [
           {
             type: "text",
-            text: JSON.stringify(res.toolResult ?? res, null, 2),
+            text: JSON.stringify(
+              structuredContent ?? res.toolResult ?? res,
+              null,
+              2,
+            ),
           },
         ];
     return {
       content,
+      ...(structuredContent !== undefined ? { structuredContent } : {}),
       isError: Boolean(res.isError),
     };
   }

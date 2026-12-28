@@ -212,6 +212,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       path: z.string().describe("Absolute file path to edit"),
@@ -274,6 +280,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       path: z.string().describe("Absolute file path to write"),
@@ -323,6 +335,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       revision_id: z
@@ -371,6 +389,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       source_server_id: z.string().describe("Source server ID"),
       source_path: z.string().describe("Absolute path on source server"),
@@ -486,6 +510,12 @@ export const fileTools = [
     requiredScope: McpScope.WRITE,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       source_path: z.string().describe("Current absolute path"),
