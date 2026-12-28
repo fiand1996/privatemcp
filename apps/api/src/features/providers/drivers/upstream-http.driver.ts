@@ -53,6 +53,7 @@ interface PooledHttpEntry {
   fingerprint: string;
   idleTimer: NodeJS.Timeout | null;
   closed: boolean;
+  closePromise?: Promise<void>;
 }
 
 function buildUpstreamHeaders(
@@ -126,33 +127,41 @@ function isRetryableSessionError(err: unknown, entry: PooledHttpEntry): boolean 
   );
 }
 
-async function closePooledEntry(entry: PooledHttpEntry): Promise<void> {
+function closePooledEntry(entry: PooledHttpEntry): Promise<void> {
+  if (entry.closePromise) {
+    return entry.closePromise;
+  }
+
   entry.closed = true;
   if (entry.idleTimer) {
     clearTimeout(entry.idleTimer);
     entry.idleTimer = null;
   }
 
-  if (
-    entry.transport instanceof StreamableHTTPClientTransport &&
-    entry.transport.sessionId
-  ) {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        entry.transport.terminateSession().catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, TERMINATE_SESSION_TIMEOUT_MS);
-          timer.unref();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+  entry.closePromise = (async () => {
+    if (
+      entry.transport instanceof StreamableHTTPClientTransport &&
+      entry.transport.sessionId
+    ) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          entry.transport.terminateSession().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, TERMINATE_SESSION_TIMEOUT_MS);
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
-  }
 
-  await entry.client.close().catch(() => {});
-  await entry.transport.close().catch(() => {});
+    await entry.client.close().catch(() => {});
+    await entry.transport.close().catch(() => {});
+  })();
+
+  return entry.closePromise;
 }
 
 export function createHeaderInjectingFetch(
@@ -230,6 +239,9 @@ class UpstreamHttpPoolImpl {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
+    }
+    if (entry.closed || this.pool.get(key) !== entry) {
+      return;
     }
     const effectiveIdle = Math.max(
       50,
@@ -339,16 +351,13 @@ class UpstreamHttpPoolImpl {
       };
 
       transport.onerror = (err) => {
-        if (config.transport === UpstreamTransport.SSE) {
-          entry.closed = true;
-          if (this.pool.get(key) === entry) {
-            this.pool.delete(key);
-          }
-        }
         log.debug(
           { providerId: key, err: err.message },
           "Upstream HTTP/SSE transport error",
         );
+        if (config.transport === UpstreamTransport.SSE) {
+          void this.evictEntry(key, entry);
+        }
       };
 
       try {

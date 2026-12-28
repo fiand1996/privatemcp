@@ -660,7 +660,11 @@ export class ProvidersService {
           cwd: isStdio ? (input.cwd ?? null) : null,
           encryptedEnvJson,
           envKeysJson: JSON.stringify(envKeys),
-          idleTimeoutMs: input.idleTimeoutMs ?? CONFIG.STDIO_IDLE_TIMEOUT_MS,
+          idleTimeoutMs:
+            input.idleTimeoutMs ??
+            (isStdio
+              ? CONFIG.STDIO_IDLE_TIMEOUT_MS
+              : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS),
           prefixMode: input.prefixMode ?? ToolPrefixMode.AUTO,
           toolPrefix: input.toolPrefix || input.slug,
           cachedToolsJson: "[]",

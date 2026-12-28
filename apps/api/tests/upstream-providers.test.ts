@@ -19,6 +19,7 @@ import {
 
 process.env.DATABASE_URL = ":memory:";
 process.env.ENABLE_STDIO_PROVIDERS = "true";
+process.env.UPSTREAM_HTTP_IDLE_TIMEOUT_MS = "180000";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 process.env.JWT_SECRET = "test-server-jwt-secret-must-not-leak";
 
@@ -849,6 +850,7 @@ await server.connect(transport);
 
       if (req.method === "DELETE") {
         deleteCount += 1;
+        await new Promise((r) => setTimeout(r, 15));
         if (incomingSid && sessions.has(incomingSid)) {
           const s = sessions.get(incomingSid)!;
           sessions.delete(incomingSid);
@@ -954,8 +956,12 @@ await server.connect(transport);
         }),
       });
       assert.equal(createRes.status, 201);
-      const created = (await createRes.json()) as { id: string };
+      const created = (await createRes.json()) as {
+        id: string;
+        idleTimeoutMs: number;
+      };
       providerId = created.id;
+      assert.equal(created.idleTimeoutMs, 180_000);
 
       // Sync establishes the initial pooled session (initializeCount = 1)
       const syncRes = await fetch(
@@ -1008,24 +1014,39 @@ await server.connect(transport);
       assert.equal(parsed1.sessionId, parsed2.sessionId);
       assert.equal(initializeCount, 1);
 
-      // 3. Simulate server-side session expiration (HTTP 404) -> transparent reconnect & retry
+      // 3. Simulate server-side session expiration (HTTP 404) under concurrent requests
+      // -> deduplicated single DELETE teardown + single transparent reconnect & retry
       for (const s of sessions.values()) {
         await s.transport.close().catch(() => {});
         await s.server.close().catch(() => {});
       }
       sessions.clear();
 
-      const call3 = await mcpRpc("/mcp-readonly", poolKey, "tools/call", {
-        name: "session_counter",
-        arguments: {},
-      });
-      assert.equal(call3.status, 200);
-      const parsed3 = JSON.parse(
-        (call3.body as { result?: { content?: Array<{ text?: string }> } })
+      const beforeExpireDeletes = deleteCount;
+      const [call3a, call3b] = await Promise.all([
+        mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+          name: "session_counter",
+          arguments: {},
+        }),
+        mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+          name: "session_counter",
+          arguments: {},
+        }),
+      ]);
+      assert.equal(call3a.status, 200);
+      assert.equal(call3b.status, 200);
+      const parsed3a = JSON.parse(
+        (call3a.body as { result?: { content?: Array<{ text?: string }> } })
           .result?.content?.[0]?.text ?? "{}",
       ) as { sessionId: string; calls: number };
-      assert.equal(parsed3.calls, 1);
-      assert.notEqual(parsed3.sessionId, parsed1.sessionId);
+      const parsed3b = JSON.parse(
+        (call3b.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+      assert.deepEqual([parsed3a.calls, parsed3b.calls].sort(), [1, 2]);
+      assert.equal(parsed3a.sessionId, parsed3b.sessionId);
+      assert.notEqual(parsed3a.sessionId, parsed1.sessionId);
+      assert.equal(deleteCount - beforeExpireDeletes, 1);
       assert.equal(initializeCount, 2);
       assert.equal(upstreamHttpPool.hasSession(providerId), true);
 
