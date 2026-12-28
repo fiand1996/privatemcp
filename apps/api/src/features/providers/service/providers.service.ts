@@ -51,6 +51,7 @@ import {
 } from "../drivers/json-schema-zod.js";
 import {
   UpstreamHttpDriver,
+  upstreamHttpPool,
   type DecryptedHttpAuthConfig,
   type UpstreamHttpConnectionConfig,
 } from "../drivers/upstream-http.driver.js";
@@ -168,6 +169,7 @@ function buildHttpConfig(row: ProviderRow): UpstreamHttpConnectionConfig {
     );
   }
   return {
+    providerId: row.id,
     url: row.url,
     transport:
       row.transport === UpstreamTransport.SSE
@@ -176,6 +178,7 @@ function buildHttpConfig(row: ProviderRow): UpstreamHttpConnectionConfig {
     auth: decryptAuthPayload(row),
     allowPrivateNetwork: row.allowPrivateNetwork,
     timeoutMs: row.timeoutMs,
+    idleTimeoutMs: row.idleTimeoutMs,
   };
 }
 
@@ -657,7 +660,11 @@ export class ProvidersService {
           cwd: isStdio ? (input.cwd ?? null) : null,
           encryptedEnvJson,
           envKeysJson: JSON.stringify(envKeys),
-          idleTimeoutMs: input.idleTimeoutMs ?? CONFIG.STDIO_IDLE_TIMEOUT_MS,
+          idleTimeoutMs:
+            input.idleTimeoutMs ??
+            (isStdio
+              ? CONFIG.STDIO_IDLE_TIMEOUT_MS
+              : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS),
           prefixMode: input.prefixMode ?? ToolPrefixMode.AUTO,
           toolPrefix: input.toolPrefix || input.slug,
           cachedToolsJson: "[]",
@@ -797,9 +804,10 @@ export class ProvidersService {
         .get()!;
     });
 
-    if (existing.transport === UpstreamTransport.STDIO) {
-      await stdioProviderPool.evict(id);
-    }
+    await Promise.all([
+      stdioProviderPool.evict(id),
+      upstreamHttpPool.evict(id),
+    ]);
 
     sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {
       id: updated.id,
@@ -820,7 +828,10 @@ export class ProvidersService {
       throw new NotFoundError(`Upstream provider '${id}' not found`);
     }
 
-    await stdioProviderPool.evict(id);
+    await Promise.all([
+      stdioProviderPool.evict(id),
+      upstreamHttpPool.evict(id),
+    ]);
     db.delete(mcpProviders).where(eq(mcpProviders.id, id)).run();
 
     sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {

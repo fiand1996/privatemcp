@@ -1,5 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -18,6 +19,7 @@ import {
 
 process.env.DATABASE_URL = ":memory:";
 process.env.ENABLE_STDIO_PROVIDERS = "true";
+process.env.UPSTREAM_HTTP_IDLE_TIMEOUT_MS = "180000";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 process.env.JWT_SECRET = "test-server-jwt-secret-must-not-leak";
 
@@ -27,6 +29,9 @@ const { ServersService } = await import(
 );
 const { stdioProviderPool } = await import(
   "../src/features/providers/drivers/stdio-pool.driver.js"
+);
+const { upstreamHttpPool } = await import(
+  "../src/features/providers/drivers/upstream-http.driver.js"
 );
 const { jsonSchemaToZodObject, jsonSchemaToToolParameters } = await import(
   "../src/features/providers/drivers/json-schema-zod.js"
@@ -230,7 +235,10 @@ await server.connect(transport);
   });
 
   after(async () => {
-    await stdioProviderPool.shutdownAll();
+    await Promise.all([
+      stdioProviderPool.shutdownAll(),
+      upstreamHttpPool.shutdownAll(),
+    ]);
     await new Promise<void>((resolve) => mainServer.close(() => resolve()));
     await new Promise<void>((resolve) =>
       mockUpstreamServer.close(() => resolve()),
@@ -818,5 +826,323 @@ await server.connect(transport);
       roTools.get("systemd_manage")?.annotations?.readOnlyHint,
       true,
     );
+  });
+
+  it("pools stateful HTTP upstream sessions, reconnects on expired 404 session, evicts on update/delete/idle, and cleans up on shutdownAll", async () => {
+    let initializeCount = 0;
+    let deleteCount = 0;
+    const sessions = new Map<
+      string,
+      {
+        transport: StreamableHTTPServerTransport;
+        server: McpServer;
+        calls: number;
+      }
+    >();
+
+    const statefulApp = express();
+    statefulApp.use(express.json());
+    statefulApp.all("/mcp", async (req, res) => {
+      const incomingSid =
+        typeof req.headers["mcp-session-id"] === "string"
+          ? req.headers["mcp-session-id"]
+          : undefined;
+
+      if (req.method === "DELETE") {
+        deleteCount += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        if (incomingSid && sessions.has(incomingSid)) {
+          const s = sessions.get(incomingSid)!;
+          sessions.delete(incomingSid);
+          await s.transport.close().catch(() => {});
+          await s.server.close().catch(() => {});
+        }
+        res.status(200).end();
+        return;
+      }
+
+      if (req.method === "GET") {
+        // Indicate server does not offer standalone GET SSE stream
+        res.status(405).end();
+        return;
+      }
+
+      if (incomingSid) {
+        const existing = sessions.get(incomingSid);
+        if (!existing) {
+          res.status(404).json({
+            jsonrpc: "2.0",
+            error: { code: -32001, message: "Session not found" },
+            id: null,
+          });
+          return;
+        }
+        await existing.transport.handleRequest(req, res, req.body);
+        return;
+      }
+
+      // New stateful session on initialize
+      initializeCount += 1;
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const sessionState = { calls: 0 };
+
+      const statefulMcp = new McpServer({
+        name: "stateful-http-upstream",
+        version: "1.0.0",
+      });
+      statefulMcp.registerTool(
+        "session_counter",
+        {
+          title: "Session Counter",
+          description: "Returns session ID and per-session call count",
+          inputSchema: {},
+          annotations: { readOnlyHint: true },
+        },
+        async () => {
+          sessionState.calls += 1;
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  sessionId,
+                  calls: sessionState.calls,
+                }),
+              },
+            ],
+          };
+        },
+      );
+
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => sessionId,
+        enableJsonResponse: true,
+      });
+      await statefulMcp.connect(transport);
+      sessions.set(sessionId, {
+        transport,
+        server: statefulMcp,
+        calls: 0,
+      });
+      await transport.handleRequest(req, res, req.body);
+    });
+
+    const statefulServer = http.createServer(statefulApp);
+    await new Promise<void>((resolve) => {
+      statefulServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const stAddr = statefulServer.address();
+    if (!stAddr || typeof stAddr === "string") {
+      throw new Error("Failed to bind stateful upstream server");
+    }
+    const statefulUrl = `http://127.0.0.1:${stAddr.port}/mcp`;
+
+    let providerId = "";
+    try {
+      // 1. Register stateful HTTP upstream provider
+      const createRes = await fetch(`${baseUrl}/api/v1/providers`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          slug: "stateful-http",
+          name: "Stateful HTTP MCP",
+          transport: UpstreamTransport.STREAMABLE_HTTP,
+          url: statefulUrl,
+          authType: UpstreamAuthType.NONE,
+          allowPrivateNetwork: true,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()) as {
+        id: string;
+        idleTimeoutMs: number;
+      };
+      providerId = created.id;
+      assert.equal(created.idleTimeoutMs, 180_000);
+
+      // Sync establishes the initial pooled session (initializeCount = 1)
+      const syncRes = await fetch(
+        `${baseUrl}/api/v1/providers/${providerId}/sync`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        },
+      );
+      assert.equal(syncRes.status, 200);
+      assert.equal(initializeCount, 1);
+      assert.equal(upstreamHttpPool.hasSession(providerId), true);
+
+      const keyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          name: "Stateful Pool Key",
+          scopes: [McpScope.READ],
+          allowedServerIds: [],
+          allowedModules: ["stateful-http"],
+          readonlyOnly: true,
+        }),
+      });
+      const { secret: poolKey } = (await keyRes.json()) as { secret: string };
+
+      // 2. Repeated tool calls reuse the exact same session (no extra initialize)
+      const call1 = await mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+        name: "session_counter",
+        arguments: {},
+      });
+      const call2 = await mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+        name: "session_counter",
+        arguments: {},
+      });
+      const parsed1 = JSON.parse(
+        (call1.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+      const parsed2 = JSON.parse(
+        (call2.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+
+      assert.equal(parsed1.calls, 1);
+      assert.equal(parsed2.calls, 2);
+      assert.equal(parsed1.sessionId, parsed2.sessionId);
+      assert.equal(initializeCount, 1);
+
+      // 3. Simulate server-side session expiration (HTTP 404) under concurrent requests
+      // -> deduplicated single DELETE teardown + single transparent reconnect & retry
+      for (const s of sessions.values()) {
+        await s.transport.close().catch(() => {});
+        await s.server.close().catch(() => {});
+      }
+      sessions.clear();
+
+      const beforeExpireDeletes = deleteCount;
+      const [call3a, call3b] = await Promise.all([
+        mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+          name: "session_counter",
+          arguments: {},
+        }),
+        mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+          name: "session_counter",
+          arguments: {},
+        }),
+      ]);
+      assert.equal(call3a.status, 200);
+      assert.equal(call3b.status, 200);
+      const parsed3a = JSON.parse(
+        (call3a.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+      const parsed3b = JSON.parse(
+        (call3b.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+      assert.deepEqual([parsed3a.calls, parsed3b.calls].sort(), [1, 2]);
+      assert.equal(parsed3a.sessionId, parsed3b.sessionId);
+      assert.notEqual(parsed3a.sessionId, parsed1.sessionId);
+      assert.equal(deleteCount - beforeExpireDeletes, 1);
+      assert.equal(initializeCount, 2);
+      assert.equal(upstreamHttpPool.hasSession(providerId), true);
+
+      // 4. Updating provider config immediately evicts cached session
+      const beforeUpdateDeletes = deleteCount;
+      const patchRes = await fetch(
+        `${baseUrl}/api/v1/providers/${providerId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ description: "Updated description" }),
+        },
+      );
+      assert.equal(patchRes.status, 200);
+      assert.equal(upstreamHttpPool.hasSession(providerId), false);
+      assert.ok(deleteCount > beforeUpdateDeletes);
+
+      // Next call initializes a fresh session
+      const call4 = await mcpRpc("/mcp-readonly", poolKey, "tools/call", {
+        name: "session_counter",
+        arguments: {},
+      });
+      const parsed4 = JSON.parse(
+        (call4.body as { result?: { content?: Array<{ text?: string }> } })
+          .result?.content?.[0]?.text ?? "{}",
+      ) as { sessionId: string; calls: number };
+      assert.equal(parsed4.calls, 1);
+      assert.equal(initializeCount, 3);
+      assert.equal(upstreamHttpPool.hasSession(providerId), true);
+
+      // 5. Deleting provider evicts cached session cleanly
+      const delRes = await fetch(`${baseUrl}/api/v1/providers/${providerId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(delRes.status, 204);
+      providerId = "";
+      assert.equal(upstreamHttpPool.hasSession(created.id), false);
+
+      // 6. Idle timeout evicts inactive pooled sessions automatically
+      const idleId = "prv_idle_http_test";
+      await upstreamHttpPool.callTool(
+        {
+          providerId: idleId,
+          url: statefulUrl,
+          transport: UpstreamTransport.STREAMABLE_HTTP,
+          auth: { authType: UpstreamAuthType.NONE },
+          allowPrivateNetwork: true,
+          timeoutMs: 5_000,
+          idleTimeoutMs: 120,
+        },
+        "session_counter",
+        {},
+      );
+      assert.equal(upstreamHttpPool.hasSession(idleId), true);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(upstreamHttpPool.hasSession(idleId), false);
+
+      // 7. shutdownAll tears down all active pooled HTTP sessions
+      const shutdownId = "prv_shutdown_http_test";
+      await upstreamHttpPool.callTool(
+        {
+          providerId: shutdownId,
+          url: statefulUrl,
+          transport: UpstreamTransport.STREAMABLE_HTTP,
+          auth: { authType: UpstreamAuthType.NONE },
+          allowPrivateNetwork: true,
+          timeoutMs: 5_000,
+          idleTimeoutMs: 60_000,
+        },
+        "session_counter",
+        {},
+      );
+      assert.equal(upstreamHttpPool.hasSession(shutdownId), true);
+      await upstreamHttpPool.shutdownAll();
+      assert.equal(upstreamHttpPool.getPoolSize(), 0);
+      assert.equal(upstreamHttpPool.hasSession(shutdownId), false);
+    } finally {
+      if (providerId) {
+        await fetch(`${baseUrl}/api/v1/providers/${providerId}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }).catch(() => {});
+      }
+      await upstreamHttpPool.shutdownAll();
+      for (const s of sessions.values()) {
+        await s.transport.close().catch(() => {});
+        await s.server.close().catch(() => {});
+      }
+      sessions.clear();
+      await new Promise<void>((resolve) =>
+        statefulServer.close(() => resolve()),
+      );
+    }
   });
 });
