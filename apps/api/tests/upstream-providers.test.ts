@@ -28,6 +28,9 @@ const { ServersService } = await import(
 const { stdioProviderPool } = await import(
   "../src/features/providers/drivers/stdio-pool.driver.js"
 );
+const { jsonSchemaToZodObject, jsonSchemaToToolParameters } = await import(
+  "../src/features/providers/drivers/json-schema-zod.js"
+);
 const { default: app } = await import("../src/app.js");
 
 let mainServer: http.Server;
@@ -103,7 +106,11 @@ describe("Phase 3 Upstream MCP Gateways (Streamable HTTP & Pooled stdio)", () =>
           annotations: { readOnlyHint: true },
         },
         async ({ message }) => ({
-          content: [{ type: "text", text: `pong:${message}` }],
+          content: [
+            { type: "text", text: `pong:${message}` },
+            { type: "image", data: "AAAA", mimeType: "image/png" },
+          ],
+          structuredContent: { echoed: message, ok: true },
         }),
       );
       upstreamMcp.registerTool(
@@ -174,18 +181,22 @@ server.registerTool(
     inputSchema: { tag: z.string().optional() },
     annotations: { readOnlyHint: true },
   },
-  async ({ tag }) => ({
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify({
-          tag: tag || "default",
-          customVar: process.env.CUSTOM_DEMO_VAR || null,
-          leakedJwtSecret: Boolean(process.env.JWT_SECRET),
-        }),
-      },
-    ],
-  }),
+  async ({ tag }) => {
+    const payload = {
+      tag: tag || "default",
+      customVar: process.env.CUSTOM_DEMO_VAR || null,
+      leakedJwtSecret: Boolean(process.env.JWT_SECRET),
+    };
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(payload),
+        },
+      ],
+      structuredContent: payload,
+    };
+  },
 );
 
 const transport = new StdioServerTransport();
@@ -357,16 +368,27 @@ await server.connect(transport);
     assert.ok(toolNames.includes("ping_upstream")); // unprefixed upstream
     assert.ok(toolNames.includes("mock-http__list_servers")); // prefixed on collision
 
-    // 6. Call read-only upstream tool on /mcp-readonly
+    // 6. Call read-only upstream tool on /mcp-readonly (verifies structuredContent + non-text blocks)
     const pingCall = await mcpRpc("/mcp-readonly", roKey, "tools/call", {
       name: "ping_upstream",
       arguments: { message: "privatemcp" },
     });
     assert.equal(pingCall.status, 200);
-    const pingText = (
-      pingCall.body as { result?: { content?: Array<{ text?: string }> } }
-    ).result?.content?.[0]?.text;
-    assert.equal(pingText, "pong:privatemcp");
+    const pingResult = (
+      pingCall.body as {
+        result?: {
+          content?: Array<{ type: string; text?: string; mimeType?: string }>;
+          structuredContent?: { echoed: string; ok: boolean };
+        };
+      }
+    ).result;
+    assert.equal(pingResult?.content?.[0]?.text, "pong:privatemcp");
+    assert.equal(pingResult?.content?.[1]?.type, "image");
+    assert.equal(pingResult?.content?.[1]?.mimeType, "image/png");
+    assert.deepEqual(pingResult?.structuredContent, {
+      echoed: "privatemcp",
+      ok: true,
+    });
 
     // 7. Call colliding mutating upstream tool on /mcp with write scope
     const collideCall = await mcpRpc("/mcp", rwKey, "tools/call", {
@@ -502,9 +524,19 @@ await server.connect(transport);
       arguments: { tag: "verify" },
     });
     assert.equal(callRes.status, 200);
-    const rawText = (
-      callRes.body as { result?: { content?: Array<{ text?: string }> } }
-    ).result?.content?.[0]?.text;
+    const stdioResult = (
+      callRes.body as {
+        result?: {
+          content?: Array<{ text?: string }>;
+          structuredContent?: {
+            tag: string;
+            customVar: string | null;
+            leakedJwtSecret: boolean;
+          };
+        };
+      }
+    ).result;
+    const rawText = stdioResult?.content?.[0]?.text;
     assert.ok(rawText);
     const parsed = JSON.parse(rawText) as {
       tag: string;
@@ -514,6 +546,11 @@ await server.connect(transport);
     assert.equal(parsed.tag, "verify");
     assert.equal(parsed.customVar, "hello-stdio-42");
     assert.equal(parsed.leakedJwtSecret, false);
+    assert.deepEqual(stdioResult?.structuredContent, {
+      tag: "verify",
+      customVar: "hello-stdio-42",
+      leakedJwtSecret: false,
+    });
 
     // Clean up stdio provider & evict pooled process
     const delRes = await fetch(`${baseUrl}/api/v1/providers/${created.id}`, {
@@ -521,5 +558,210 @@ await server.connect(transport);
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(delRes.status, 204);
+  });
+
+  it("preserves complex JSON schemas (anyOf/oneOf/allOf/const/$ref/non-string enums) and exposes built-in tool annotations", async () => {
+    const complexSchema: Record<string, unknown> = {
+      type: "object",
+      $defs: {
+        Filter: {
+          type: "object",
+          properties: {
+            field: { type: "string" },
+            limit: { enum: [10, 25, 50] },
+          },
+          required: ["field"],
+        },
+        RecursiveNode: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            child: { $ref: "#/$defs/RecursiveNode" },
+          },
+          required: ["id"],
+        },
+      },
+      properties: {
+        nullableNote: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+          description: "Optional note",
+        },
+        target: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" } },
+          ],
+        },
+        apiVersion: { const: "v2" },
+        priority: { enum: [1, 2, 3] },
+        flag: { enum: [true, false] },
+        filter: { $ref: "#/$defs/Filter" },
+        combined: {
+          allOf: [
+            { $ref: "#/$defs/Filter" },
+            {
+              type: "object",
+              properties: { active: { type: "boolean" } },
+              required: ["active"],
+            },
+          ],
+        },
+        node: { $ref: "#/$defs/RecursiveNode" },
+      },
+      required: ["target", "apiVersion", "priority"],
+    };
+
+    const zodObj = jsonSchemaToZodObject(complexSchema);
+    assert.equal(
+      zodObj.safeParse({
+        nullableNote: null,
+        target: ["a", "b"],
+        apiVersion: "v2",
+        priority: 2,
+        flag: true,
+        filter: { field: "status", limit: 25 },
+        combined: { field: "name", active: true },
+        node: { id: "root", child: { id: "leaf" } },
+      }).success,
+      true,
+    );
+    assert.equal(
+      zodObj.safeParse({
+        target: "single",
+        apiVersion: "v1",
+        priority: 2,
+      }).success,
+      false,
+    );
+    assert.equal(
+      zodObj.safeParse({
+        target: "single",
+        apiVersion: "v2",
+        priority: 99,
+      }).success,
+      false,
+    );
+
+    const jsonSchemaOut = z.toJSONSchema(zodObj) as {
+      properties?: Record<string, Record<string, unknown>>;
+    };
+    assert.ok(jsonSchemaOut.properties?.apiVersion);
+    assert.equal(jsonSchemaOut.properties?.apiVersion?.const, "v2");
+    assert.ok(Array.isArray(jsonSchemaOut.properties?.priority?.anyOf));
+    assert.ok(Array.isArray(jsonSchemaOut.properties?.target?.anyOf));
+    assert.equal(
+      jsonSchemaOut.properties?.nullableNote?.description,
+      "Optional note",
+    );
+    assert.deepEqual(jsonSchemaOut.properties?.nullableNote?.type, [
+      "string",
+      "null",
+    ]);
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.combined?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.active,
+    );
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.combined?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.field,
+    );
+    assert.ok(
+      (
+        jsonSchemaOut.properties?.filter?.properties as
+          | Record<string, unknown>
+          | undefined
+      )?.limit,
+    );
+
+    const params = jsonSchemaToToolParameters(complexSchema);
+    const paramMap = new Map(params.map((p) => [p.name, p]));
+    assert.equal(paramMap.get("nullableNote")?.type, "string | null");
+    assert.equal(paramMap.get("target")?.type, "string | string[]");
+    assert.equal(paramMap.get("apiVersion")?.type, '"v2"');
+    assert.equal(paramMap.get("priority")?.type, "1 | 2 | 3");
+    assert.equal(paramMap.get("filter")?.type, "object");
+
+    // Verify built-in server-ops tool annotations on /mcp vs /mcp-readonly
+    const keyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Annotations Check Key",
+        scopes: [McpScope.READ, McpScope.WRITE, McpScope.EXEC],
+        allowedServerIds: ["srv_local"],
+        readonlyOnly: false,
+      }),
+    });
+    const { secret: rwKey } = (await keyRes.json()) as { secret: string };
+
+    type ListedTool = {
+      name: string;
+      annotations?: {
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+        openWorldHint?: boolean;
+      };
+    };
+
+    const rwList = await mcpRpc("/mcp", rwKey, "tools/list");
+    const rwTools = new Map(
+      (
+        (rwList.body as { result?: { tools?: ListedTool[] } }).result?.tools ??
+        []
+      ).map((t) => [t.name, t]),
+    );
+    assert.equal(rwTools.get("list_servers")?.annotations?.readOnlyHint, true);
+    assert.equal(
+      rwTools.get("list_servers")?.annotations?.destructiveHint,
+      false,
+    );
+    assert.equal(
+      rwTools.get("list_servers")?.annotations?.idempotentHint,
+      true,
+    );
+    assert.equal(rwTools.get("exec_command")?.annotations?.readOnlyHint, false);
+    assert.equal(
+      rwTools.get("exec_command")?.annotations?.destructiveHint,
+      true,
+    );
+    assert.equal(rwTools.get("exec_command")?.annotations?.openWorldHint, true);
+    assert.equal(
+      rwTools.get("docker_manage")?.annotations?.readOnlyHint,
+      false,
+    );
+    assert.equal(
+      rwTools.get("docker_manage")?.annotations?.destructiveHint,
+      true,
+    );
+
+    const roList = await mcpRpc("/mcp-readonly", rwKey, "tools/list");
+    const roTools = new Map(
+      (
+        (roList.body as { result?: { tools?: ListedTool[] } }).result?.tools ??
+        []
+      ).map((t) => [t.name, t]),
+    );
+    assert.equal(
+      roTools.get("docker_manage")?.annotations?.readOnlyHint,
+      true,
+    );
+    assert.equal(
+      roTools.get("docker_manage")?.annotations?.destructiveHint,
+      false,
+    );
+    assert.equal(
+      roTools.get("systemd_manage")?.annotations?.readOnlyHint,
+      true,
+    );
   });
 });

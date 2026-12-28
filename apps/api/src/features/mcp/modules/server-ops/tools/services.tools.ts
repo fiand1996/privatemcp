@@ -59,6 +59,12 @@ export const serviceTools = [
         : McpScope.READ,
     readonlyAvailable: true,
     risk: "medium",
+    annotations: ({ readonlyEndpoint }) => ({
+      readOnlyHint: readonlyEndpoint,
+      destructiveHint: !readonlyEndpoint,
+      idempotentHint: readonlyEndpoint,
+      openWorldHint: false,
+    }),
     inputSchema: ({ readonlyEndpoint }: { readonlyEndpoint: boolean }) => ({
       server_id: z.string().describe("Target server ID"),
       action: z
@@ -162,6 +168,12 @@ export const serviceTools = [
         : McpScope.READ,
     readonlyAvailable: true,
     risk: "medium",
+    annotations: ({ readonlyEndpoint }) => ({
+      readOnlyHint: readonlyEndpoint,
+      destructiveHint: !readonlyEndpoint,
+      idempotentHint: readonlyEndpoint,
+      openWorldHint: false,
+    }),
     inputSchema: ({ readonlyEndpoint }: { readonlyEndpoint: boolean }) => ({
       server_id: z.string().describe("Target server ID"),
       action: z

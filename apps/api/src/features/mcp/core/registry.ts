@@ -21,8 +21,38 @@ import type {
   McpMountOptions,
   McpMountResult,
   McpProvider,
+  McpToolAnnotations,
   McpToolContext,
+  McpToolDefinition,
 } from "./types.js";
+
+function resolveToolAnnotations(
+  tool: McpToolDefinition,
+  readonlyEndpoint: boolean,
+): McpToolAnnotations {
+  const isReadOnly =
+    readonlyEndpoint || (tool.readonlyAvailable && tool.risk === "low");
+  const defaults: McpToolAnnotations = {
+    readOnlyHint: isReadOnly,
+    destructiveHint: isReadOnly ? false : tool.risk === "high",
+    idempotentHint: isReadOnly,
+    openWorldHint: false,
+  };
+
+  if (!tool.annotations) {
+    return defaults;
+  }
+
+  const overrides =
+    typeof tool.annotations === "function"
+      ? tool.annotations({ readonlyEndpoint })
+      : tool.annotations;
+
+  return {
+    ...defaults,
+    ...overrides,
+  };
+}
 
 function tokenHasScope(token: VerifiedMcpToken, required: McpScope): boolean {
   return (
@@ -98,12 +128,15 @@ class BuiltInModuleProvider implements McpProvider {
           ? tool.description({ readonlyEndpoint })
           : tool.description;
 
+      const annotations = resolveToolAnnotations(tool, readonlyEndpoint);
+
       server.registerTool(
         tool.name,
         {
           title: tool.title,
           description,
           inputSchema,
+          annotations,
         },
         async (rawArgs: Record<string, unknown>) => {
           const started = Date.now();

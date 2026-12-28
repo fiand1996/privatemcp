@@ -14,6 +14,12 @@ export const execTools = [
     requiredScope: McpScope.EXEC,
     readonlyAvailable: false,
     risk: "high",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       command: z.string().describe("Shell command to execute"),
@@ -52,6 +58,12 @@ export const execTools = [
     requiredScope: McpScope.EXEC,
     readonlyAvailable: false,
     risk: "high",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       server_id: z.string().describe("Target server ID"),
       command: z.string().describe("Shell command to run in the background"),
@@ -130,6 +142,12 @@ export const execTools = [
     requiredScope: McpScope.EXEC,
     readonlyAvailable: false,
     risk: "medium",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       job_id: z.string().describe("Running job ID to cancel"),
     },

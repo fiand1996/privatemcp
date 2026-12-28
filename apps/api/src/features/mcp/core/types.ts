@@ -22,6 +22,17 @@ export interface McpToolAuditMeta {
   args?: Record<string, unknown>;
 }
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export type ToolAnnotationsFactory =
+  | McpToolAnnotations
+  | ((opts: { readonlyEndpoint: boolean }) => McpToolAnnotations);
+
 export type ToolSchemaFactory<TShape extends z.ZodRawShape> =
   | TShape
   | ((opts: { readonlyEndpoint: boolean }) => TShape);
@@ -41,6 +52,7 @@ export interface McpToolDefinition<
   catalogScope?: McpScope;
   readonlyAvailable: boolean;
   risk: McpToolRisk;
+  annotations?: ToolAnnotationsFactory;
   inputSchema: ToolSchemaFactory<TShape>;
   exampleArgs: Record<string, unknown>;
   auditMeta?: (args: z.infer<z.ZodObject<NoInfer<TShape>>>) => McpToolAuditMeta;

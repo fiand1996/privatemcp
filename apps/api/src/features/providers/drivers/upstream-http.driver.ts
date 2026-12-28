@@ -18,6 +18,12 @@ export interface DecryptedHttpAuthConfig {
   customHeaders?: Record<string, string>;
 }
 
+export interface UpstreamToolCallResult {
+  content: Array<Record<string, unknown>>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
 export interface UpstreamHttpConnectionConfig {
   url: string;
   transport: UpstreamTransport.STREAMABLE_HTTP | UpstreamTransport.SSE;
@@ -173,22 +179,33 @@ export class UpstreamHttpDriver {
     config: UpstreamHttpConnectionConfig,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
+  ): Promise<UpstreamToolCallResult> {
     return withUpstreamHttpClient(config, async (client) => {
       const res = await client.callTool({
         name: toolName,
         arguments: args,
       });
+      const structuredContent =
+        res.structuredContent &&
+        typeof res.structuredContent === "object" &&
+        !Array.isArray(res.structuredContent)
+          ? (res.structuredContent as Record<string, unknown>)
+          : undefined;
       const content = Array.isArray(res.content)
         ? (res.content as Array<Record<string, unknown>>)
         : [
             {
               type: "text",
-              text: JSON.stringify(res.toolResult ?? res, null, 2),
+              text: JSON.stringify(
+                structuredContent ?? res.toolResult ?? res,
+                null,
+                2,
+              ),
             },
           ];
       return {
         content,
+        ...(structuredContent !== undefined ? { structuredContent } : {}),
         isError: Boolean(res.isError),
       };
     });
