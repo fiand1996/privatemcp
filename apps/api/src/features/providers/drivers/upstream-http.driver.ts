@@ -18,7 +18,10 @@ import {
 import { CONFIG } from "../../../common/config/index.js";
 import { AppError } from "../../../common/errors/index.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
-import { assertSafeUpstreamUrl } from "./ssrf.js";
+import {
+  assertSafeUpstreamUrlSyntax,
+  ssrfSafeFetch,
+} from "./ssrf.js";
 
 const log = createScopedLogger("UpstreamHttpPool");
 
@@ -174,7 +177,7 @@ export function createHeaderInjectingFetch(
     const targetUrl =
       typeof input === "string" ? input : input.toString();
 
-    const parsedTarget = await assertSafeUpstreamUrl(
+    const parsedTarget = assertSafeUpstreamUrlSyntax(
       targetUrl,
       allowPrivateNetwork,
     );
@@ -203,6 +206,15 @@ export function createHeaderInjectingFetch(
       : init?.signal
         ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
         : AbortSignal.timeout(timeoutMs);
+
+    if (!allowPrivateNetwork) {
+      return ssrfSafeFetch(input, {
+        ...init,
+        headers: mergedHeaders,
+        redirect: "error",
+        signal,
+      });
+    }
 
     return fetch(input, {
       ...init,
@@ -303,7 +315,7 @@ class UpstreamHttpPoolImpl {
 
     const gen = this.getGeneration(key);
     const connectPromise = (async (): Promise<PooledHttpEntry> => {
-      const safeUrl = await assertSafeUpstreamUrl(
+      const safeUrl = assertSafeUpstreamUrlSyntax(
         config.url,
         config.allowPrivateNetwork,
       );

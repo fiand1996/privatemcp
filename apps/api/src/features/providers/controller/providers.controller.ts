@@ -71,13 +71,47 @@ export class ProvidersController {
         String(req.params.id),
         input,
       );
+      const auditDetails: Record<string, unknown> = {};
+      if (input.name !== undefined) auditDetails.name = input.name;
+      if (input.description !== undefined)
+        auditDetails.description = input.description;
+      if (input.transport !== undefined)
+        auditDetails.transport = input.transport;
+      if (input.enabled !== undefined) auditDetails.enabled = input.enabled;
+      if (input.url !== undefined) auditDetails.url = input.url;
+      if (input.authType !== undefined) auditDetails.authType = input.authType;
+      if (input.authHeaderName !== undefined)
+        auditDetails.authHeaderName = input.authHeaderName;
+      if (input.clearSecretConfig !== undefined)
+        auditDetails.clearSecretConfig = input.clearSecretConfig;
+      if (input.allowPrivateNetwork !== undefined)
+        auditDetails.allowPrivateNetwork = input.allowPrivateNetwork;
+      if (input.timeoutMs !== undefined)
+        auditDetails.timeoutMs = input.timeoutMs;
+      if (input.command !== undefined) auditDetails.command = input.command;
+      if (input.args !== undefined) auditDetails.argsCount = input.args.length;
+      if (input.cwd !== undefined) auditDetails.cwd = input.cwd;
+      if (input.clearEnv !== undefined) auditDetails.clearEnv = input.clearEnv;
+      if (input.idleTimeoutMs !== undefined)
+        auditDetails.idleTimeoutMs = input.idleTimeoutMs;
+      if (input.prefixMode !== undefined)
+        auditDetails.prefixMode = input.prefixMode;
+      if (input.toolPrefix !== undefined)
+        auditDetails.toolPrefix = input.toolPrefix;
+      if (input.authSecret !== undefined)
+        auditDetails.authSecretUpdated = true;
+      if (input.customHeaders !== undefined)
+        auditDetails.customHeaderKeys = Object.keys(input.customHeaders);
+      if (input.env !== undefined)
+        auditDetails.envKeys = Object.keys(input.env);
+
       AuditService.recordAdminMutation({
         actor: req.dashboardUser,
         action: "provider.updated",
         targetType: "provider",
         targetId: updated.id,
         providerId: updated.slug,
-        details: input as Record<string, unknown>,
+        details: auditDetails,
       });
       res.json(updated);
     } catch (err) {

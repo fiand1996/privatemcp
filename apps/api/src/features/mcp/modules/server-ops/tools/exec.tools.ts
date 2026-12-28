@@ -39,12 +39,12 @@ export const execTools = [
     },
     handler: async ({ server_id, command, cwd, timeout_ms }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      if (cwd) {
-        PolicyService.assertPathAllowed(record, cwd);
-      }
+      const resolvedCwd = cwd
+        ? await PolicyService.assertRealPathAllowed(record, executor, cwd)
+        : undefined;
       PolicyService.assertCommandAllowed(record, command);
       return executor.exec(command, {
-        cwd,
+        cwd: resolvedCwd,
         timeoutMs: timeout_ms,
       });
     },
@@ -82,15 +82,15 @@ export const execTools = [
       cwd: "/opt/apps/privatemcp",
     },
     handler: async ({ server_id, command, cwd, timeout_ms }, ctx) => {
-      const { record } = ServersService.getExecutor(server_id);
-      if (cwd) {
-        PolicyService.assertPathAllowed(record, cwd);
-      }
+      const { record, executor } = ServersService.getExecutor(server_id);
+      const resolvedCwd = cwd
+        ? await PolicyService.assertRealPathAllowed(record, executor, cwd)
+        : undefined;
       PolicyService.assertCommandAllowed(record, command);
       return JobsService.startJob({
         serverId: server_id,
         command,
-        cwd,
+        cwd: resolvedCwd,
         timeoutMs: timeout_ms,
         userId: ctx.token.userId,
         userName: ctx.token.userName,

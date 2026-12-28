@@ -22,8 +22,12 @@ export const fileTools = [
     exampleArgs: { server_id: "srv_local", path: "/etc" },
     handler: async ({ server_id, path }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
-      return executor.listDir(path);
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        path,
+      );
+      return executor.listDir(resolvedPath);
     },
   }),
 
@@ -73,9 +77,13 @@ export const fileTools = [
       max_results,
     }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
-      return executor.findFiles({
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
         path,
+      );
+      return executor.findFiles({
+        path: resolvedPath,
         pattern,
         type,
         maxDepth: max_depth,
@@ -132,9 +140,13 @@ export const fileTools = [
       max_results,
     }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
-      return executor.searchFiles({
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
         path,
+      );
+      return executor.searchFiles({
+        path: resolvedPath,
         pattern,
         regex,
         caseSensitive: case_sensitive,
@@ -194,8 +206,12 @@ export const fileTools = [
       line_numbers,
     }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
-      return executor.readFile(path, {
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        path,
+      );
+      return executor.readFile(resolvedPath, {
         startLine: start_line,
         endLine: end_line,
         tailLines: tail_lines,
@@ -248,13 +264,17 @@ export const fileTools = [
     }),
     handler: async ({ server_id, path, old_text, new_text, replace_all }, ctx) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        path,
+      );
       let revisionId: string | null = null;
       try {
-        const previousContent = await executor.readFile(path);
+        const previousContent = await executor.readFile(resolvedPath);
         revisionId = RevisionsService.createSnapshot({
           serverId: server_id,
-          path,
+          path: resolvedPath,
           previousContent,
           operation: "edit_file",
           userId: ctx.token.userId,
@@ -263,7 +283,7 @@ export const fileTools = [
       } catch {
         // ignore snapshot errors on unreadable files
       }
-      const editRes = await executor.editFile(path, {
+      const editRes = await executor.editFile(resolvedPath, {
         oldText: old_text,
         newText: new_text,
         replaceAll: replace_all,
@@ -302,13 +322,17 @@ export const fileTools = [
     }),
     handler: async ({ server_id, path, content }, ctx) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        path,
+      );
       let revisionId: string | null = null;
       try {
-        const previousContent = await executor.readFile(path);
+        const previousContent = await executor.readFile(resolvedPath);
         revisionId = RevisionsService.createSnapshot({
           serverId: server_id,
-          path,
+          path: resolvedPath,
           previousContent,
           operation: "write_file",
           userId: ctx.token.userId,
@@ -317,7 +341,7 @@ export const fileTools = [
       } catch {
         // new file (no previous version to snapshot)
       }
-      await executor.writeFile(path, content);
+      await executor.writeFile(resolvedPath, content);
       return {
         ok: true,
         path,
@@ -370,8 +394,12 @@ export const fileTools = [
         );
       }
       const { record: srv, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(srv, rev.path);
-      await executor.writeFile(rev.path, previousContent);
+      const resolvedPath = await PolicyService.assertRealPathAllowed(
+        srv,
+        executor,
+        rev.path,
+      );
+      await executor.writeFile(resolvedPath, previousContent);
       return {
         ok: true,
         restoredRevisionId: rev.id,
@@ -430,11 +458,19 @@ export const fileTools = [
 
       const src = ServersService.getExecutor(source_server_id);
       const dst = ServersService.getExecutor(target_server_id);
-      PolicyService.assertPathAllowed(src.record, source_path);
-      PolicyService.assertPathAllowed(dst.record, target_path);
+      const resolvedSource = await PolicyService.assertRealPathAllowed(
+        src.record,
+        src.executor,
+        source_path,
+      );
+      const resolvedTarget = await PolicyService.assertRealPathAllowed(
+        dst.record,
+        dst.executor,
+        target_path,
+      );
 
-      const data = await src.executor.readFileBuffer(source_path);
-      await dst.executor.writeFileBuffer(target_path, data);
+      const data = await src.executor.readFileBuffer(resolvedSource);
+      await dst.executor.writeFileBuffer(resolvedTarget, data);
       return {
         ok: true,
         sourceServerId: source_server_id,
@@ -473,26 +509,40 @@ export const fileTools = [
     }),
     handler: async ({ server_id, path, recursive }, ctx) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, path);
+      const resolvedDeletePath = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        path,
+        { followFinalSymlink: false },
+      );
 
       let revisionId: string | null = null;
       if (!recursive) {
         try {
-          const previousContent = await executor.readFile(path);
-          revisionId = RevisionsService.createSnapshot({
-            serverId: server_id,
+          const resolvedTargetPath = await PolicyService.assertRealPathAllowed(
+            record,
+            executor,
             path,
-            previousContent,
-            operation: "delete_file",
-            userId: ctx.token.userId,
-            userName: ctx.token.userName,
-          });
+            { followFinalSymlink: true },
+          );
+          if (resolvedTargetPath === resolvedDeletePath) {
+            const previousContent =
+              await executor.readFile(resolvedDeletePath);
+            revisionId = RevisionsService.createSnapshot({
+              serverId: server_id,
+              path: resolvedDeletePath,
+              previousContent,
+              operation: "delete_file",
+              userId: ctx.token.userId,
+              userName: ctx.token.userName,
+            });
+          }
         } catch {
-          // ignore if binary/unreadable/directory
+          // ignore if symlink outside policy, binary, unreadable, or directory
         }
       }
 
-      await executor.deleteFile(path, { recursive });
+      await executor.deleteFile(resolvedDeletePath, { recursive });
       return {
         ok: true,
         path,
@@ -528,9 +578,25 @@ export const fileTools = [
     },
     handler: async ({ server_id, source_path, target_path }) => {
       const { record, executor } = ServersService.getExecutor(server_id);
-      PolicyService.assertPathAllowed(record, source_path);
-      PolicyService.assertPathAllowed(record, target_path);
-      await executor.moveFile(source_path, target_path);
+      const resolvedSource = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        source_path,
+        { followFinalSymlink: false },
+      );
+      await PolicyService.assertRealPathAllowed(record, executor, source_path, {
+        followFinalSymlink: true,
+      });
+      const resolvedTarget = await PolicyService.assertRealPathAllowed(
+        record,
+        executor,
+        target_path,
+        { followFinalSymlink: false },
+      );
+      await PolicyService.assertRealPathAllowed(record, executor, target_path, {
+        followFinalSymlink: true,
+      });
+      await executor.moveFile(resolvedSource, resolvedTarget);
       return {
         ok: true,
         sourcePath: source_path,

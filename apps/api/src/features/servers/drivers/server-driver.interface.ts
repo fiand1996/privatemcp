@@ -87,7 +87,20 @@ export interface BackgroundExecHandle {
   cancel: () => void;
 }
 
+export interface ResolvePathOptions {
+  /**
+   * When true (default), follows symlinks including the final path component
+   * (including dangling symlinks). When false, resolves parent directories
+   * canonically while keeping the final path component as-is (for unlink/rename).
+   */
+  followFinalSymlink?: boolean;
+}
+
 export interface ServerExecutor {
+  resolveRealPath(
+    targetPath: string,
+    options?: ResolvePathOptions,
+  ): Promise<string>;
   exec(
     command: string,
     options?: { cwd?: string; timeoutMs?: number },

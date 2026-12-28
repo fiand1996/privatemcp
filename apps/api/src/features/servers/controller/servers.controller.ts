@@ -51,6 +51,29 @@ export class ServersController {
         dto.allowedPaths !== undefined ||
         dto.blockedPaths !== undefined ||
         dto.blockedCommands !== undefined;
+      const auditDetails: Record<string, unknown> = {};
+      if (dto.name !== undefined) auditDetails.name = dto.name;
+      if (dto.description !== undefined)
+        auditDetails.description = dto.description;
+      if (dto.host !== undefined) auditDetails.host = dto.host;
+      if (dto.port !== undefined) auditDetails.port = dto.port;
+      if (dto.username !== undefined) auditDetails.username = dto.username;
+      if (dto.authType !== undefined) auditDetails.authType = dto.authType;
+      if (dto.hostKeyFingerprint !== undefined)
+        auditDetails.hostKeyFingerprint = dto.hostKeyFingerprint;
+      if (dto.guardrailsEnabled !== undefined)
+        auditDetails.guardrailsEnabled = dto.guardrailsEnabled;
+      if (dto.allowedPaths !== undefined)
+        auditDetails.allowedPaths = dto.allowedPaths;
+      if (dto.blockedPaths !== undefined)
+        auditDetails.blockedPaths = dto.blockedPaths;
+      if (dto.blockedCommands !== undefined)
+        auditDetails.blockedCommands = dto.blockedCommands;
+      if (dto.tags !== undefined) auditDetails.tags = dto.tags;
+      if (dto.enabled !== undefined) auditDetails.enabled = dto.enabled;
+      if (dto.credential !== undefined) auditDetails.credentialUpdated = true;
+      if (dto.passphrase !== undefined) auditDetails.passphraseUpdated = true;
+
       AuditService.recordAdminMutation({
         actor: req.dashboardUser,
         action: isGuardrailChange
@@ -61,7 +84,7 @@ export class ServersController {
         providerId: "server-ops",
         serverId: updated.id,
         serverName: updated.name,
-        details: dto as Record<string, unknown>,
+        details: auditDetails,
       });
       res.json({ server: updated });
     } catch (err) {

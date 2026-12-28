@@ -1,16 +1,32 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
 import jwt from "jsonwebtoken";
+import {
+  ServerDriver,
+  UpstreamAuthType,
+  UpstreamTransport,
+} from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_STDIO_PROVIDERS = "true";
 process.env.JWT_SECRET = "test-secret-jwt-123456789012345678901234567890";
 process.env.ENCRYPTION_KEY = "test-secret-enc-123456789012345678901234567890";
 process.env.METRICS_API_KEY = "test-metrics-secret-key-1234567890";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 
 const { db, runMigrations } = await import("../src/common/db/index.js");
+const { auditLogs } = await import(
+  "../src/features/audit/schema/audit.schema.js"
+);
+const { fileRevisions } = await import(
+  "../src/features/servers/schema/servers.schema.js"
+);
 const { oauthClients } = await import(
   "../src/features/oauth/schema/oauth.schema.js"
 );
@@ -20,8 +36,17 @@ const { OAuthService } = await import(
 const { ServersService } = await import(
   "../src/features/servers/service/servers.service.js"
 );
+const { PolicyService } = await import(
+  "../src/features/servers/service/policy.service.js"
+);
+const { RevisionsService, ENCRYPTED_REVISION_PREFIX } = await import(
+  "../src/features/servers/service/revisions.service.js"
+);
 const { LocalServerDriver } = await import(
   "../src/features/servers/drivers/local.driver.js"
+);
+const { resolveSftpCanonicalPath } = await import(
+  "../src/features/servers/drivers/ssh.driver.js"
 );
 const {
   assertSafePublicHttpsUrl,
@@ -29,6 +54,13 @@ const {
   JWT_BEARER_ASSERTION_TYPE,
   validateCimdDocument,
 } = await import("../src/features/oauth/service/cimd.service.js");
+const {
+  assertSafeUpstreamUrl,
+  closeSsrfDispatcher,
+  createSsrfLookup,
+  createSsrfProtectedAgent,
+  ssrfSafeFetch,
+} = await import("../src/features/providers/drivers/ssrf.js");
 const { createHeaderInjectingFetch } = await import(
   "../src/features/providers/drivers/upstream-http.driver.js"
 );
@@ -86,6 +118,7 @@ describe("Security Hardening Regression Suite", () => {
   });
 
   after(async () => {
+    await closeSsrfDispatcher();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -952,5 +985,692 @@ describe("Security Hardening Regression Suite", () => {
     assert.match(csp, /object-src 'none'/);
     assert.match(csp, /base-uri 'self'/);
     assert.match(csp, /frame-ancestors 'none'/);
+  });
+
+  it("sanitizes provider.updated and server.updated audit logs so arbitrary header/env/arg secrets never persist", async () => {
+    // 1. Create an HTTP provider and update it with non-standard secret key names
+    const createHttp = await fetch(`${baseUrl}/api/v1/providers`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        slug: "audit-redact-http",
+        name: "Audit Redact HTTP",
+        transport: UpstreamTransport.STREAMABLE_HTTP,
+        url: "http://127.0.0.1:9999/mcp",
+        authType: UpstreamAuthType.NONE,
+        allowPrivateNetwork: true,
+      }),
+    });
+    assert.equal(createHttp.status, 201);
+    const httpProvider = (await createHttp.json()) as { id: string };
+
+    const updateHttp = await fetch(
+      `${baseUrl}/api/v1/providers/${httpProvider.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          name: "Audit Redact HTTP Updated",
+          authType: UpstreamAuthType.CUSTOM_HEADERS,
+          authSecret: "raw-bearer-value-must-not-leak-001",
+          customHeaders: {
+            "X-Session-Id": "session-value-must-not-leak-002",
+            CF_ACCOUNT: "cf-account-value-must-not-leak-003",
+          },
+        }),
+      },
+    );
+    assert.equal(updateHttp.status, 200);
+
+    // 2. Create a stdio provider and update it with non-standard env var names and CLI args
+    const createStdio = await fetch(`${baseUrl}/api/v1/providers`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        slug: "audit-redact-stdio",
+        name: "Audit Redact Stdio",
+        transport: UpstreamTransport.STDIO,
+        command: "node",
+        args: ["-e", "console.log('ok')"],
+      }),
+    });
+    assert.equal(createStdio.status, 201);
+    const stdioProvider = (await createStdio.json()) as { id: string };
+
+    const updateStdio = await fetch(
+      `${baseUrl}/api/v1/providers/${stdioProvider.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          args: ["--pat=ghp_arg_value_must_not_leak_004"],
+          env: {
+            GH_PAT: "ghp_env_value_must_not_leak_005",
+            CF_ZONE: "cf_zone_value_must_not_leak_006",
+          },
+        }),
+      },
+    );
+    assert.equal(updateStdio.status, 200);
+
+    const httpAuditRow = db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.targetId, httpProvider.id))
+      .all()
+      .find((r) => r.action === "provider.updated");
+    assert.ok(httpAuditRow);
+    const httpRaw = httpAuditRow.argsJson ?? "";
+    assert.equal(httpRaw.includes("raw-bearer-value-must-not-leak-001"), false);
+    assert.equal(httpRaw.includes("session-value-must-not-leak-002"), false);
+    assert.equal(httpRaw.includes("cf-account-value-must-not-leak-003"), false);
+    const httpParsed = JSON.parse(httpRaw) as Record<string, unknown>;
+    assert.equal(httpParsed.authSecretUpdated, true);
+    assert.deepEqual(httpParsed.customHeaderKeys, ["X-Session-Id", "CF_ACCOUNT"]);
+    assert.equal(httpParsed.customHeaders, undefined);
+    assert.equal(httpParsed.authSecret, undefined);
+
+    const stdioAuditRow = db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.targetId, stdioProvider.id))
+      .all()
+      .find((r) => r.action === "provider.updated");
+    assert.ok(stdioAuditRow);
+    const stdioRaw = stdioAuditRow.argsJson ?? "";
+    assert.equal(stdioRaw.includes("ghp_arg_value_must_not_leak_004"), false);
+    assert.equal(stdioRaw.includes("ghp_env_value_must_not_leak_005"), false);
+    assert.equal(stdioRaw.includes("cf_zone_value_must_not_leak_006"), false);
+    const stdioParsed = JSON.parse(stdioRaw) as Record<string, unknown>;
+    assert.deepEqual(stdioParsed.envKeys, ["GH_PAT", "CF_ZONE"]);
+    assert.equal(stdioParsed.argsCount, 1);
+    assert.equal(stdioParsed.env, undefined);
+    assert.equal(stdioParsed.args, undefined);
+
+    // 3. Server update audit redaction
+    const srv = ServersService.create({
+      name: "Audit Redact SSH",
+      driver: ServerDriver.SSH,
+      host: "10.0.0.25",
+      port: 22,
+      username: "ops",
+    });
+    const patchSrv = await fetch(`${baseUrl}/api/v1/servers/${srv.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        credential: "ssh-password-must-not-leak-007",
+        passphrase: "ssh-passphrase-must-not-leak-008",
+      }),
+    });
+    assert.equal(patchSrv.status, 200);
+    const srvAuditRow = db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.targetId, srv.id))
+      .all()
+      .find((r) => r.action === "server.updated");
+    assert.ok(srvAuditRow);
+    const srvRaw = srvAuditRow.argsJson ?? "";
+    assert.equal(srvRaw.includes("ssh-password-must-not-leak-007"), false);
+    assert.equal(srvRaw.includes("ssh-passphrase-must-not-leak-008"), false);
+    const srvParsed = JSON.parse(srvRaw) as Record<string, unknown>;
+    assert.equal(srvParsed.credentialUpdated, true);
+    assert.equal(srvParsed.passphraseUpdated, true);
+    assert.equal(srvParsed.credential, undefined);
+    assert.equal(srvParsed.passphrase, undefined);
+
+    // Cleanup test records
+    await fetch(`${baseUrl}/api/v1/providers/${httpProvider.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    await fetch(`${baseUrl}/api/v1/providers/${stdioProvider.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    ServersService.remove(srv.id);
+  });
+
+  it("blocks DNS rebinding TOCTOU at TCP connect time via pinned undici lookup", async () => {
+    let hitLocalServer = false;
+    const localTarget = http.createServer((_req, res) => {
+      hitLocalServer = true;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ secret: "should-never-be-reached" }));
+    });
+    await new Promise<void>((resolve) =>
+      localTarget.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = localTarget.address();
+    if (!addr || typeof addr === "string") throw new Error("bind failed");
+
+    // Simulate a DNS rebinding server: lookup #1 returns public IP, lookup #2 returns 127.0.0.1
+    let dnsCalls = 0;
+    const rebindingLookup = async () => {
+      dnsCalls += 1;
+      if (dnsCalls === 1) {
+        return [{ address: "93.184.216.34", family: 4 }];
+      }
+      return [{ address: "127.0.0.1", family: 4 }];
+    };
+
+    const rebindingAgent = createSsrfProtectedAgent(rebindingLookup);
+    const mixedAgent = createSsrfProtectedAgent(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "127.0.0.1", family: 4 },
+    ]);
+
+    try {
+      // Pre-flight check sees lookup #1 (public IP) and succeeds
+      await assertSafeUpstreamUrl(
+        "https://rebind.example.test/mcp",
+        false,
+        rebindingLookup,
+      );
+      assert.equal(dnsCalls, 1);
+
+      // Actual fetch triggers lookup #2 (rebound to 127.0.0.1) inside connect.lookup -> blocked!
+      await assert.rejects(
+        () =>
+          ssrfSafeFetch(
+            `http://rebind.example.test:${addr.port}/mcp`,
+            { method: "GET" },
+            rebindingAgent,
+          ),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "SSRF_BLOCKED",
+      );
+      assert.equal(dnsCalls, 2);
+      assert.equal(hitLocalServer, false);
+
+      // Mixed public + private A/AAAA answer is also blocked before socket dial
+      await assert.rejects(
+        () =>
+          ssrfSafeFetch(
+            `http://mixed.example.test:${addr.port}/mcp`,
+            { method: "GET" },
+            mixedAgent,
+          ),
+        (err: unknown) =>
+          err instanceof Error &&
+          (err as { code?: string }).code === "SSRF_BLOCKED",
+      );
+      assert.equal(hitLocalServer, false);
+
+      // Direct createSsrfLookup verification for both all=true (Node autoSelectFamily) and single mode
+      const publicLookup = createSsrfLookup(async () => [
+        { address: "93.184.216.34", family: 4 },
+      ]);
+      const allAddresses = await new Promise<
+        Array<{ address: string; family: number }>
+      >((resolve, reject) => {
+        publicLookup("public.example.test", { all: true }, (err, addrs) => {
+          if (err) reject(err);
+          else
+            resolve(
+              addrs as unknown as Array<{ address: string; family: number }>,
+            );
+        });
+      });
+      assert.deepEqual(allAddresses, [{ address: "93.184.216.34", family: 4 }]);
+
+      const singleAddress = await new Promise<{
+        address: string;
+        family: number;
+      }>((resolve, reject) => {
+        publicLookup("public.example.test", { family: 4 }, (err, a, f) => {
+          if (err) reject(err);
+          else resolve({ address: String(a), family: Number(f) });
+        });
+      });
+      assert.deepEqual(singleAddress, { address: "93.184.216.34", family: 4 });
+    } finally {
+      await rebindingAgent.close();
+      await mixedAgent.close();
+      await new Promise<void>((resolve) => localTarget.close(() => resolve()));
+    }
+  });
+
+  it("encrypts file_revisions.previous_content at rest via AES-256-GCM while reading legacy plaintext rows", () => {
+    const secretContent =
+      "DATABASE_URL=postgres://user:super-secret-db-pass@db/app\nAPI_TOKEN=tok_live_987654321\n";
+    const revId = RevisionsService.createSnapshot({
+      serverId: "srv_local",
+      path: "/opt/app/.env",
+      previousContent: secretContent,
+      operation: "edit_file",
+    });
+    assert.ok(revId);
+
+    // Raw SQLite row MUST be encrypted and MUST NOT contain plaintext secrets
+    const rawRow = db
+      .select()
+      .from(fileRevisions)
+      .where(eq(fileRevisions.id, revId))
+      .get();
+    assert.ok(rawRow);
+    assert.ok(rawRow.previousContent.startsWith(ENCRYPTED_REVISION_PREFIX));
+    assert.equal(rawRow.previousContent.includes("super-secret-db-pass"), false);
+    assert.equal(rawRow.previousContent.includes("tok_live_987654321"), false);
+    assert.equal(rawRow.bytesBefore, Buffer.byteLength(secretContent, "utf8"));
+
+    // RevisionsService.getById decrypts transparently back to exact original plaintext
+    const restored = RevisionsService.getById(revId);
+    assert.equal(restored.previousContent, secretContent);
+
+    // Legacy unencrypted row still reads cleanly for backward compatibility
+    const legacyId = "rev_legacy_plaintext_compat";
+    const legacyPlain = "LEGACY_KEY=legacy-plain-value\n";
+    db.insert(fileRevisions)
+      .values({
+        id: legacyId,
+        serverId: "srv_local",
+        path: "/opt/app/legacy.conf",
+        previousContent: legacyPlain,
+        bytesBefore: Buffer.byteLength(legacyPlain, "utf8"),
+        operation: "write_file",
+        createdAt: Date.now(),
+      })
+      .run();
+
+    const legacyRestored = RevisionsService.getById(legacyId);
+    assert.equal(legacyRestored.previousContent, legacyPlain);
+  });
+
+  it("resolves symlinks (including dangling and SSH/SFTP symlinks) before enforcing path guardrails", async () => {
+    const tmpRoot = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "pmcp-symlink-sec-")),
+    );
+    const allowedDir = path.join(tmpRoot, "allowed");
+    const blockedSubdir = path.join(allowedDir, "blocked");
+    const outsideDir = path.join(tmpRoot, "outside");
+
+    await fs.mkdir(blockedSubdir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    const outsideSecretPath = path.join(outsideDir, "secret.txt");
+    const blockedFilePath = path.join(blockedSubdir, "blocked.txt");
+    const validFilePath = path.join(allowedDir, "valid.txt");
+    await fs.writeFile(outsideSecretPath, "TOP_SECRET_OUTSIDE\n", "utf8");
+    await fs.writeFile(blockedFilePath, "TOP_SECRET_BLOCKED\n", "utf8");
+    await fs.writeFile(validFilePath, "hello-world\n", "utf8");
+
+    const linkToOutside = path.join(allowedDir, "link_outside.txt");
+    const linkToBlocked = path.join(allowedDir, "link_blocked.txt");
+    const linkDirOutside = path.join(allowedDir, "link_outside_dir");
+    const danglingOutside = path.join(allowedDir, "dangling_outside.txt");
+    const danglingTarget = path.join(outsideDir, "should-not-exist.txt");
+
+    await fs.symlink(outsideSecretPath, linkToOutside);
+    await fs.symlink(blockedFilePath, linkToBlocked);
+    await fs.symlink(outsideDir, linkDirOutside);
+    await fs.symlink(danglingTarget, danglingOutside);
+
+    const guardedSrv = ServersService.create({
+      name: "Symlink Guarded Local",
+      driver: ServerDriver.LOCAL,
+      guardrailsEnabled: true,
+      allowedPaths: [allowedDir],
+      blockedPaths: [blockedSubdir],
+    });
+
+    const keyRes = await fetch(`${baseUrl}/api/v1/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Symlink Test Key",
+        scopes: ["mcp:read", "mcp:write"],
+        allowedServerIds: [guardedSrv.id],
+        readonlyOnly: false,
+      }),
+    });
+    assert.equal(keyRes.status, 201);
+    const { secret: apiKey } = (await keyRes.json()) as { secret: string };
+
+    const callMcpTool = async (
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<{ isError: boolean; text: string }> => {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      const raw = await res.text();
+      const ct = res.headers.get("content-type") ?? "";
+      const jsonStr = ct.includes("text/event-stream")
+        ? raw
+            .split("\n")
+            .filter((l) => l.startsWith("data: "))
+            .map((l) => l.slice(6))
+            .join("")
+        : raw;
+      const parsed = JSON.parse(jsonStr) as {
+        result?: {
+          isError?: boolean;
+          content?: Array<{ text?: string }>;
+        };
+      };
+      return {
+        isError: Boolean(parsed.result?.isError),
+        text: parsed.result?.content?.[0]?.text ?? "",
+      };
+    };
+
+    try {
+      // 1. Reading symlinks pointing outside allowedPaths or into blockedPaths -> DENIED
+      const r1 = await callMcpTool("read_file", {
+        server_id: guardedSrv.id,
+        path: linkToOutside,
+      });
+      assert.equal(r1.isError, true);
+      assert.match(r1.text, /Access denied by server guardrail/i);
+
+      const r2 = await callMcpTool("read_file", {
+        server_id: guardedSrv.id,
+        path: linkToBlocked,
+      });
+      assert.equal(r2.isError, true);
+      assert.match(r2.text, /Access denied by server guardrail/i);
+
+      // 2. Directory operations through symlinked directory -> DENIED
+      for (const [tool, extra] of [
+        ["list_dir", {}],
+        ["find_files", { pattern: "*.txt" }],
+        ["search_files", { pattern: "SECRET" }],
+      ] as const) {
+        const res = await callMcpTool(tool, {
+          server_id: guardedSrv.id,
+          path: linkDirOutside,
+          ...extra,
+        });
+        assert.equal(res.isError, true, `${tool} on symlink dir must fail`);
+        assert.match(res.text, /Access denied by server guardrail/i);
+      }
+
+      // 3. Writing through a dangling symlink or symlinked parent dir -> DENIED & target not created
+      const wDangling = await callMcpTool("write_file", {
+        server_id: guardedSrv.id,
+        path: danglingOutside,
+        content: "escaped!",
+      });
+      assert.equal(wDangling.isError, true);
+      assert.match(wDangling.text, /Access denied by server guardrail/i);
+      await assert.rejects(() => fs.access(danglingTarget));
+
+      const wNested = await callMcpTool("write_file", {
+        server_id: guardedSrv.id,
+        path: path.join(linkDirOutside, "sub", "nested.txt"),
+        content: "escaped!",
+      });
+      assert.equal(wNested.isError, true);
+      assert.match(wNested.text, /Access denied by server guardrail/i);
+
+      // 4. Editing, moving, transferring through symlinks -> DENIED
+      const e1 = await callMcpTool("edit_file", {
+        server_id: guardedSrv.id,
+        path: linkToOutside,
+        old_text: "TOP_SECRET_OUTSIDE",
+        new_text: "HACKED",
+      });
+      assert.equal(e1.isError, true);
+      assert.equal(
+        await fs.readFile(outsideSecretPath, "utf8"),
+        "TOP_SECRET_OUTSIDE\n",
+      );
+
+      const m1 = await callMcpTool("move_file", {
+        server_id: guardedSrv.id,
+        source_path: linkToOutside,
+        target_path: path.join(allowedDir, "moved.txt"),
+      });
+      assert.equal(m1.isError, true);
+
+      const t1 = await callMcpTool("transfer_file", {
+        source_server_id: guardedSrv.id,
+        source_path: linkToOutside,
+        target_server_id: guardedSrv.id,
+        target_path: path.join(allowedDir, "copied.txt"),
+      });
+      assert.equal(t1.isError, true);
+
+      // 5. Deleting a file INSIDE a symlinked directory -> DENIED
+      const dDirLink = await callMcpTool("delete_file", {
+        server_id: guardedSrv.id,
+        path: path.join(linkDirOutside, "secret.txt"),
+      });
+      assert.equal(dDirLink.isError, true);
+      assert.equal(
+        await fs.readFile(outsideSecretPath, "utf8"),
+        "TOP_SECRET_OUTSIDE\n",
+      );
+
+      // 6. Deleting a symlink directly inside allowedDir removes ONLY the link
+      // (preserves outside target AND does NOT snapshot target contents)
+      const dLink = await callMcpTool("delete_file", {
+        server_id: guardedSrv.id,
+        path: linkToOutside,
+      });
+      assert.equal(dLink.isError, false);
+      const dLinkBody = JSON.parse(dLink.text) as {
+        ok: boolean;
+        revisionId: string | null;
+      };
+      assert.equal(dLinkBody.ok, true);
+      assert.equal(dLinkBody.revisionId, null);
+      await assert.rejects(() => fs.lstat(linkToOutside));
+      assert.equal(
+        await fs.readFile(outsideSecretPath, "utf8"),
+        "TOP_SECRET_OUTSIDE\n",
+      );
+
+      // 7. Legitimate regular file inside allowedDir still works & creates encrypted revision
+      const okEdit = await callMcpTool("edit_file", {
+        server_id: guardedSrv.id,
+        path: validFilePath,
+        old_text: "hello-world",
+        new_text: "hello-secure",
+      });
+      assert.equal(okEdit.isError, false);
+      const okEditBody = JSON.parse(okEdit.text) as {
+        revisionId: string | null;
+      };
+      assert.ok(okEditBody.revisionId);
+      const revRow = db
+        .select()
+        .from(fileRevisions)
+        .where(eq(fileRevisions.id, okEditBody.revisionId))
+        .get();
+      assert.ok(revRow?.previousContent.startsWith(ENCRYPTED_REVISION_PREFIX));
+
+      // 8. SSH/SFTP canonical symlink resolution unit verification (mock SFTP fs)
+      const mockLinks = new Map<string, string>([
+        ["/opt/app/link_etc", "/etc/shadow"],
+        ["/opt/app/dangling_etc", "/etc/cron.d/pwn"],
+        ["/opt/app/dir_link", "/etc"],
+        ["/opt/app/loop_a", "/opt/app/loop_b"],
+        ["/opt/app/loop_b", "/opt/app/loop_a"],
+      ]);
+      const mockExisting = new Set<string>([
+        "/",
+        "/home",
+        "/home/ops",
+        "/opt",
+        "/opt/app",
+        "/opt/app/real.conf",
+        "/etc",
+        "/etc/shadow",
+        "/etc/cron.d",
+      ]);
+      const enoent = (p: string) =>
+        Object.assign(new Error(`No such file: ${p}`), { code: 2 });
+
+      const mockSftp = {
+        realpath(
+          p: string,
+          cb: (err: Error | undefined, absPath: string) => void,
+        ) {
+          if (p === ".") {
+            cb(undefined, "/home/ops");
+            return;
+          }
+          if (mockLinks.has(p)) {
+            const target = mockLinks.get(p)!;
+            if (mockExisting.has(target)) {
+              cb(undefined, target);
+              return;
+            }
+            cb(enoent(p), "");
+            return;
+          }
+          if (p.startsWith("/opt/app/dir_link/")) {
+            const remapped = `/etc/${p.slice("/opt/app/dir_link/".length)}`;
+            if (mockExisting.has(remapped)) {
+              cb(undefined, remapped);
+              return;
+            }
+            cb(enoent(p), "");
+            return;
+          }
+          if (mockExisting.has(p)) {
+            cb(undefined, p);
+            return;
+          }
+          cb(enoent(p), "");
+        },
+        lstat(
+          p: string,
+          cb: (
+            err: Error | undefined,
+            stats: { isSymbolicLink(): boolean },
+          ) => void,
+        ) {
+          if (mockLinks.has(p)) {
+            cb(undefined, { isSymbolicLink: () => true });
+            return;
+          }
+          if (mockExisting.has(p)) {
+            cb(undefined, { isSymbolicLink: () => false });
+            return;
+          }
+          cb(enoent(p), { isSymbolicLink: () => false });
+        },
+        readlink(
+          p: string,
+          cb: (err: Error | undefined, target: string) => void,
+        ) {
+          const target = mockLinks.get(p);
+          if (!target) {
+            cb(enoent(p), "");
+            return;
+          }
+          cb(undefined, target);
+        },
+      };
+
+      assert.equal(
+        await resolveSftpCanonicalPath(mockSftp, "/opt/app/link_etc", true),
+        "/etc/shadow",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(mockSftp, "/opt/app/link_etc", false),
+        "/opt/app/link_etc",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(mockSftp, "/opt/app/dangling_etc", true),
+        "/etc/cron.d/pwn",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(
+          mockSftp,
+          "/opt/app/dir_link/sub/new.conf",
+          true,
+        ),
+        "/etc/sub/new.conf",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(
+          mockSftp,
+          "/opt/app/dir_link/shadow",
+          false,
+        ),
+        "/etc/shadow",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(mockSftp, "~/notes.txt", true),
+        "/home/ops/notes.txt",
+      );
+      await assert.rejects(
+        () => resolveSftpCanonicalPath(mockSftp, "/opt/app/loop_a", true),
+        /Too many levels of symbolic links/i,
+      );
+
+      // Verify PolicyService.assertRealPathAllowed blocks SFTP symlink escapes
+      const sshPolicyServer = {
+        ...guardedSrv,
+        allowedPaths: ["/opt/app"],
+        blockedPaths: ["/etc/shadow"],
+      };
+      const mockSftpExecutor = {
+        resolveRealPath: (
+          targetPath: string,
+          options?: { followFinalSymlink?: boolean },
+        ) =>
+          resolveSftpCanonicalPath(
+            mockSftp,
+            targetPath,
+            options?.followFinalSymlink ?? true,
+          ),
+      };
+      await assert.rejects(
+        () =>
+          PolicyService.assertRealPathAllowed(
+            sshPolicyServer,
+            mockSftpExecutor,
+            "/opt/app/dangling_etc",
+          ),
+        /Access denied by server guardrail/i,
+      );
+      assert.equal(
+        await PolicyService.assertRealPathAllowed(
+          sshPolicyServer,
+          mockSftpExecutor,
+          "/opt/app/real.conf",
+        ),
+        "/opt/app/real.conf",
+      );
+    } finally {
+      ServersService.remove(guardedSrv.id);
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
