@@ -55,6 +55,7 @@ import {
 
 export interface VerifiedMcpToken {
   authType: McpAuthType;
+  auditAuthType?: AuditAuthType;
   tokenId: string;
   clientId: string;
   clientName: string;

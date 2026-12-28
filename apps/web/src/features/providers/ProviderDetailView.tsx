@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   Globe,
+  Play,
   RefreshCw,
   Save,
   ShieldAlert,
@@ -42,6 +43,10 @@ import { EmptyState } from "../../common/components/ui/EmptyState";
 import { SearchInput } from "../../common/components/ui/SearchInput";
 import { Skeleton } from "../../common/components/ui/Skeleton";
 import { cn, formatRelativeTime } from "../../common/lib/utils";
+import {
+  ToolPlaygroundModal,
+  type PlaygroundToolTarget,
+} from "../tools/ToolPlaygroundModal";
 
 type ReviewFilter = "all" | "needs_review" | "drifted" | "pending";
 
@@ -72,8 +77,13 @@ export function ProviderDetailView() {
   const navigate = useNavigate();
   const toast = useToast();
   const isAdmin = user?.role === UserRole.ADMIN;
+  const canTest =
+    user?.role === UserRole.ADMIN || user?.role === UserRole.OPERATOR;
 
   const [detail, setDetail] = useState<UpstreamProviderDetail | null>(null);
+  const [testingTool, setTestingTool] = useState<PlaygroundToolTarget | null>(
+    null,
+  );
   const [draftPolicies, setDraftPolicies] = useState<
     Record<string, UpstreamToolPolicy>
   >({});
@@ -873,6 +883,40 @@ export function ProviderDetailView() {
                         </Button>
                       )}
 
+                      {canTest && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={!tool.policy.enabled}
+                          title={
+                            tool.policy.enabled
+                              ? `Test ${tool.exposedName}`
+                              : "Enable tool to test"
+                          }
+                          onClick={() =>
+                            setTestingTool({
+                              moduleId: detail.slug,
+                              moduleName: detail.name,
+                              toolName: tool.exposedName,
+                              title: tool.title,
+                              description: tool.description,
+                              requiredScope: tool.policy.requiredScope,
+                              readonlyAvailable: tool.policy.readonlyAllowed,
+                              risk: tool.destructiveHint
+                                ? "high"
+                                : tool.readOnlyHint
+                                  ? "low"
+                                  : "medium",
+                              parameters: tool.parameters,
+                              exampleArgs: {},
+                            })
+                          }
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Test</span>
+                        </Button>
+                      )}
+
                       {isAdmin && (isDrifted || isPending) && (
                         <Button
                           size="sm"
@@ -954,6 +998,11 @@ export function ProviderDetailView() {
           )}
         </Card>
       )}
+
+      <ToolPlaygroundModal
+        tool={testingTool}
+        onClose={() => setTestingTool(null)}
+      />
     </div>
   );
 }
