@@ -92,11 +92,12 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
 }
 
 function isBlockedLocalHostname(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/\.+$/, "");
   return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal")
   );
 }
 
@@ -296,7 +297,7 @@ export function createSsrfLookup(
     const unbracketed = unbracketHost(hostname);
     const wantsAll = typeof options === "object" && Boolean(options?.all);
     const requestedFamily =
-      typeof options === "object" && options?.family ? options.family : 0;
+      typeof options === "number" ? options : (options?.family ?? 0);
 
     const fail = (err: Error) => {
       if (wantsAll) {

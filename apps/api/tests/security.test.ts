@@ -1241,6 +1241,39 @@ describe("Security Hardening Regression Suite", () => {
         });
       });
       assert.deepEqual(singleAddress, { address: "93.184.216.34", family: 4 });
+
+      // Numeric family overload of net.LookupFunction
+      const numericFamilyAddr = await new Promise<{
+        address: string;
+        family: number;
+      }>((resolve, reject) => {
+        publicLookup(
+          "public.example.test",
+          4 as unknown as { family: number },
+          (err, a, f) => {
+            if (err) reject(err);
+            else resolve({ address: String(a), family: Number(f) });
+          },
+        );
+      });
+      assert.deepEqual(numericFamilyAddr, {
+        address: "93.184.216.34",
+        family: 4,
+      });
+
+      // Trailing-dot local FQDNs must be rejected before DNS lookup
+      for (const localUrl of [
+        "https://localhost./mcp",
+        "https://service.internal./mcp",
+        "https://printer.local./mcp",
+      ]) {
+        await assert.rejects(
+          () => assertSafeUpstreamUrl(localUrl, false),
+          (err: unknown) =>
+            err instanceof Error &&
+            (err as { code?: string }).code === "SSRF_BLOCKED",
+        );
+      }
     } finally {
       await rebindingAgent.close();
       await mixedAgent.close();
@@ -1301,9 +1334,10 @@ describe("Security Hardening Regression Suite", () => {
     const allowedDir = path.join(tmpRoot, "allowed");
     const blockedSubdir = path.join(allowedDir, "blocked");
     const outsideDir = path.join(tmpRoot, "outside");
+    const outsideSubDir = path.join(outsideDir, "sub");
 
     await fs.mkdir(blockedSubdir, { recursive: true });
-    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.mkdir(outsideSubDir, { recursive: true });
 
     const outsideSecretPath = path.join(outsideDir, "secret.txt");
     const blockedFilePath = path.join(blockedSubdir, "blocked.txt");
@@ -1315,13 +1349,17 @@ describe("Security Hardening Regression Suite", () => {
     const linkToOutside = path.join(allowedDir, "link_outside.txt");
     const linkToBlocked = path.join(allowedDir, "link_blocked.txt");
     const linkDirOutside = path.join(allowedDir, "link_outside_dir");
+    const linkDirOutsideSub = path.join(allowedDir, "link_outside_sub");
     const danglingOutside = path.join(allowedDir, "dangling_outside.txt");
     const danglingTarget = path.join(outsideDir, "should-not-exist.txt");
+    const relDanglingInOutsideSub = path.join(outsideSubDir, "rel_dangling.txt");
 
     await fs.symlink(outsideSecretPath, linkToOutside);
     await fs.symlink(blockedFilePath, linkToBlocked);
     await fs.symlink(outsideDir, linkDirOutside);
+    await fs.symlink(outsideSubDir, linkDirOutsideSub);
     await fs.symlink(danglingTarget, danglingOutside);
+    await fs.symlink("../rel-target.txt", relDanglingInOutsideSub);
 
     const guardedSrv = ServersService.create({
       name: "Symlink Guarded Local",
@@ -1435,6 +1473,22 @@ describe("Security Hardening Regression Suite", () => {
       assert.equal(wNested.isError, true);
       assert.match(wNested.text, /Access denied by server guardrail/i);
 
+      // Relative dangling symlink inside a symlinked parent dir must resolve against
+      // canonical parent (/outside/sub -> /outside/rel-target.txt), NOT /allowed/rel-target.txt
+      const wRelDangling = await callMcpTool("write_file", {
+        server_id: guardedSrv.id,
+        path: path.join(linkDirOutsideSub, "rel_dangling.txt"),
+        content: "escaped!",
+      });
+      assert.equal(wRelDangling.isError, true);
+      assert.match(wRelDangling.text, /Access denied by server guardrail/i);
+      await assert.rejects(() =>
+        fs.access(path.join(allowedDir, "rel-target.txt")),
+      );
+      await assert.rejects(() =>
+        fs.access(path.join(outsideDir, "rel-target.txt")),
+      );
+
       // 4. Editing, moving, transferring through symlinks -> DENIED
       const e1 = await callMcpTool("edit_file", {
         server_id: guardedSrv.id,
@@ -1517,6 +1571,9 @@ describe("Security Hardening Regression Suite", () => {
         ["/opt/app/link_etc", "/etc/shadow"],
         ["/opt/app/dangling_etc", "/etc/cron.d/pwn"],
         ["/opt/app/dir_link", "/etc"],
+        ["/opt/app/sub_link", "/etc/sub"],
+        ["/opt/app/sub_link/rel_dangling", "../target.conf"],
+        ["/etc/sub/rel_dangling", "../target.conf"],
         ["/opt/app/loop_a", "/opt/app/loop_b"],
         ["/opt/app/loop_b", "/opt/app/loop_a"],
       ]);
@@ -1528,6 +1585,7 @@ describe("Security Hardening Regression Suite", () => {
         "/opt/app",
         "/opt/app/real.conf",
         "/etc",
+        "/etc/sub",
         "/etc/shadow",
         "/etc/cron.d",
       ]);
@@ -1624,6 +1682,14 @@ describe("Security Hardening Regression Suite", () => {
           false,
         ),
         "/etc/shadow",
+      );
+      assert.equal(
+        await resolveSftpCanonicalPath(
+          mockSftp,
+          "/opt/app/sub_link/rel_dangling",
+          true,
+        ),
+        "/etc/target.conf",
       );
       assert.equal(
         await resolveSftpCanonicalPath(mockSftp, "~/notes.txt", true),

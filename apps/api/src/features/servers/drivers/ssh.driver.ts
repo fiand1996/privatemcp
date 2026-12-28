@@ -155,9 +155,17 @@ export async function resolveSftpCanonicalPath(
       const stat = await sftpLstat(sftp, resolved);
       if (stat.isSymbolicLink()) {
         const linkTarget = await sftpReadlink(sftp, resolved);
-        const nextPath = linkTarget.startsWith("/")
-          ? linkTarget
-          : path.posix.resolve(path.posix.dirname(resolved), linkTarget);
+        let nextPath: string;
+        if (linkTarget.startsWith("/")) {
+          nextPath = linkTarget;
+        } else {
+          const parent = path.posix.dirname(resolved);
+          const canonicalParent =
+            parent === resolved
+              ? resolved
+              : await resolveSftpCanonicalPath(sftp, parent, true, depth + 1);
+          nextPath = path.posix.resolve(canonicalParent, linkTarget);
+        }
         return resolveSftpCanonicalPath(sftp, nextPath, true, depth + 1);
       }
     } catch (lstatErr) {
@@ -177,9 +185,17 @@ export async function resolveSftpCanonicalPath(
     const stat = await sftpLstat(sftp, normalized);
     if (stat.isSymbolicLink()) {
       const linkTarget = await sftpReadlink(sftp, normalized);
-      const nextPath = linkTarget.startsWith("/")
-        ? linkTarget
-        : path.posix.resolve(path.posix.dirname(normalized), linkTarget);
+      let nextPath: string;
+      if (linkTarget.startsWith("/")) {
+        nextPath = linkTarget;
+      } else {
+        const parent = path.posix.dirname(normalized);
+        const canonicalParent =
+          parent === normalized
+            ? normalized
+            : await resolveSftpCanonicalPath(sftp, parent, true, depth + 1);
+        nextPath = path.posix.resolve(canonicalParent, linkTarget);
+      }
       return resolveSftpCanonicalPath(sftp, nextPath, true, depth + 1);
     }
   } catch (err) {

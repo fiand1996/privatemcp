@@ -81,9 +81,17 @@ export async function resolveLocalCanonicalPath(
     const stat = await fs.lstat(normalized);
     if (stat.isSymbolicLink()) {
       const linkTarget = await fs.readlink(normalized);
-      const nextPath = path.isAbsolute(linkTarget)
-        ? linkTarget
-        : path.resolve(path.dirname(normalized), linkTarget);
+      let nextPath: string;
+      if (path.isAbsolute(linkTarget)) {
+        nextPath = linkTarget;
+      } else {
+        const parent = path.dirname(normalized);
+        const canonicalParent =
+          parent === normalized
+            ? normalized
+            : await resolveLocalCanonicalPath(parent, true, depth + 1);
+        nextPath = path.resolve(canonicalParent, linkTarget);
+      }
       return resolveLocalCanonicalPath(nextPath, true, depth + 1);
     }
   } catch (err) {
