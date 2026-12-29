@@ -4,7 +4,9 @@ import type {
   DashboardAnalyticsRange,
   DashboardAttentionKind,
   DashboardAttentionSeverity,
+  UpstreamTransport,
 } from "./enums.js";
+import type { AsyncJobRecord } from "./jobs.js";
 import type { McpModuleDescriptor, McpToolDescriptor } from "./mcp.js";
 
 export type {
@@ -137,4 +139,39 @@ export interface DashboardAnalyticsResponse {
   topTools: DashboardTopToolStat[];
   topClients: DashboardTopClientStat[];
   providers: DashboardProviderLatencyStat[];
+}
+
+export interface RuntimeHttpPoolSession {
+  providerId: string;
+  providerName: string;
+  providerSlug: string | null;
+  transport: UpstreamTransport.STREAMABLE_HTTP | UpstreamTransport.SSE;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
+}
+
+export interface RuntimeStdioPoolProcess {
+  providerId: string;
+  providerName: string;
+  providerSlug: string | null;
+  transport: UpstreamTransport.STDIO;
+  pid: number | null;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
+}
+
+export interface DashboardRuntimeResponse {
+  httpSessions: RuntimeHttpPoolSession[];
+  stdioProcesses: RuntimeStdioPoolProcess[];
+  jobs: AsyncJobRecord[];
+  timestamp: number;
+}
+
+export interface EvictProviderPoolResult {
+  ok: true;
+  providerId: string;
+  providerSlug: string;
+  evicted: boolean;
 }

@@ -112,6 +112,12 @@ export function buildOpenApiSpec() {
       "/api/v1/providers/{id}/oauth/disconnect": {
         post: { summary: "Disconnect and clear stored OAuth 2.1 tokens for an upstream provider", tags: ["Providers"] },
       },
+      "/api/v1/providers/{id}/pool/evict": {
+        post: {
+          summary: "Evict active HTTP/SSE or stdio pooled sessions for an upstream provider",
+          tags: ["Providers"],
+        },
+      },
       "/api/v1/tools/test": {
         post: { summary: "Invoke a built-in or upstream MCP tool through the policy and audit pipeline", tags: ["Tools"] },
       },
@@ -132,6 +138,15 @@ export function buildOpenApiSpec() {
       "/api/v1/events/stream": {
         get: { summary: "Server-Sent Events (SSE) live stream", tags: ["Events"] },
       },
+      "/api/v1/jobs": {
+        get: { summary: "List running and recent background exec_async jobs", tags: ["Jobs"] },
+      },
+      "/api/v1/jobs/{id}": {
+        get: { summary: "Inspect background job details and stdout/stderr output", tags: ["Jobs"] },
+      },
+      "/api/v1/jobs/{id}/cancel": {
+        post: { summary: "Cancel a running background job", tags: ["Jobs"] },
+      },
       "/api/v1/dashboard/summary": {
         get: { summary: "Aggregated dashboard summary", tags: ["Dashboard"] },
       },
@@ -139,6 +154,13 @@ export function buildOpenApiSpec() {
         get: {
           summary:
             "Tool call traffic buckets, latency percentiles, top tools, and top clients (range=24h|7d)",
+          tags: ["Dashboard"],
+        },
+      },
+      "/api/v1/dashboard/runtime": {
+        get: {
+          summary:
+            "Live runtime snapshot of active upstream HTTP/SSE sessions, stdio processes, and background jobs",
           tags: ["Dashboard"],
         },
       },

@@ -27,9 +27,11 @@ import {
   DashboardAttentionKind,
   DashboardAttentionSeverity,
   SseEventType,
+  UserRole,
   type AuditLogEntry,
   type DashboardAnalyticsResponse,
   type DashboardAttentionItem,
+  type DashboardRuntimeResponse,
   type DashboardSummary,
 } from "@repo/contracts";
 import { apiRequest } from "../../common/lib/api-client";
@@ -41,6 +43,7 @@ import { Button } from "../../common/components/ui/Button";
 import { Card } from "../../common/components/ui/Card";
 import { Skeleton } from "../../common/components/ui/Skeleton";
 import { cn, formatRelativeTime } from "../../common/lib/utils";
+import { LiveRuntimeCard } from "./LiveRuntimeCard";
 import { TrafficAnalyticsCard } from "./TrafficAnalyticsCard";
 
 type SummaryTab = "audit" | "tools";
@@ -159,11 +162,27 @@ export function DashboardView() {
   const [analyticsRange, setAnalyticsRange] = useState<DashboardAnalyticsRange>(
     DashboardAnalyticsRange.LAST_24H,
   );
+  const [runtime, setRuntime] = useState<DashboardRuntimeResponse | null>(null);
+  const [runtimeLoading, setRuntimeLoading] = useState(true);
   const analyticsDebounceRef = useRef<number | null>(null);
   const analyticsReqIdRef = useRef(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<SummaryTab>("audit");
   const [showAllAttention, setShowAllAttention] = useState(false);
+
+  const loadRuntime = useCallback(async (silent = false) => {
+    if (!silent) setRuntimeLoading(true);
+    try {
+      const data = await apiRequest<DashboardRuntimeResponse>(
+        "/dashboard/runtime",
+      );
+      setRuntime(data);
+    } catch {
+      // Summary toast handles explicit refresh failures
+    } finally {
+      if (!silent) setRuntimeLoading(false);
+    }
+  }, []);
 
   const loadAnalytics = useCallback(
     async (range: DashboardAnalyticsRange, silent = false) => {
@@ -207,7 +226,8 @@ export function DashboardView() {
 
   useEffect(() => {
     void loadSummary();
-  }, [loadSummary]);
+    void loadRuntime();
+  }, [loadSummary, loadRuntime]);
 
   useEffect(() => {
     void loadAnalytics(analyticsRange);
@@ -228,8 +248,9 @@ export function DashboardView() {
     analyticsDebounceRef.current = window.setTimeout(() => {
       analyticsDebounceRef.current = null;
       void loadAnalytics(analyticsRange, true);
+      void loadRuntime(true);
     }, 1500);
-  }, [analyticsRange, loadAnalytics]);
+  }, [analyticsRange, loadAnalytics, loadRuntime]);
 
   useSSE({
     [SseEventType.AUDIT_LOG_CREATED]: (payload) => {
@@ -263,7 +284,11 @@ export function DashboardView() {
     [SseEventType.SERVER_STATUS_UPDATED]: () => void loadSummary(),
     [SseEventType.TOKEN_REVOKED]: () => void loadSummary(),
     [SseEventType.API_KEY_UPDATED]: () => void loadSummary(),
-    [SseEventType.PROVIDER_UPDATED]: () => void loadSummary(),
+    [SseEventType.PROVIDER_UPDATED]: () => {
+      void loadSummary();
+      void loadRuntime(true);
+    },
+    [SseEventType.JOB_UPDATED]: () => void loadRuntime(true),
   });
 
   const copyText = (key: string, value: string, label: string) => {
@@ -338,6 +363,7 @@ export function DashboardView() {
           onClick={() => {
             void loadSummary(true);
             void loadAnalytics(analyticsRange, true);
+            void loadRuntime(true);
           }}
           className="shrink-0 self-start sm:self-auto"
         >
@@ -649,6 +675,16 @@ export function DashboardView() {
         loading={analyticsLoading}
         range={analyticsRange}
         onRangeChange={setAnalyticsRange}
+      />
+
+      {/* Live Runtime Monitor Card */}
+      <LiveRuntimeCard
+        runtime={runtime}
+        loading={runtimeLoading}
+        canControl={
+          user?.role === UserRole.ADMIN || user?.role === UserRole.OPERATOR
+        }
+        onRefresh={() => void loadRuntime(true)}
       />
 
       {/* Main 2-Column Workspace Grid */}

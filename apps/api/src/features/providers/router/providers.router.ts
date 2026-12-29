@@ -54,3 +54,8 @@ providersRouter.post(
   requireRole([UserRole.ADMIN]),
   ProvidersController.disconnectOAuth,
 );
+providersRouter.post(
+  "/:id/pool/evict",
+  requireRole([UserRole.ADMIN, UserRole.OPERATOR]),
+  ProvidersController.evictPool,
+);

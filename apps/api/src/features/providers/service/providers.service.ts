@@ -19,6 +19,7 @@ import {
   UpstreamToolReviewStatus,
   UpstreamTransport,
   type DiscoveredUpstreamTool,
+  type EvictProviderPoolResult,
   type McpModuleDescriptor,
   type McpToolDescriptor,
   type McpToolRisk,
@@ -1522,6 +1523,38 @@ export class ProvidersService {
     return {
       provider: toProviderDetail(updated),
       approvedTools,
+    };
+  }
+
+  static async evictPool(id: string): Promise<EvictProviderPoolResult> {
+    const existing = db
+      .select({ id: mcpProviders.id, slug: mcpProviders.slug })
+      .from(mcpProviders)
+      .where(eq(mcpProviders.id, id))
+      .get();
+    if (!existing) {
+      throw new NotFoundError(`Upstream provider '${id}' not found`);
+    }
+
+    const hadSession =
+      upstreamHttpPool.hasSession(id) || stdioProviderPool.hasSession(id);
+
+    await Promise.all([
+      upstreamHttpPool.evict(id),
+      stdioProviderPool.evict(id),
+    ]);
+
+    sseManager.broadcast(SseEventType.PROVIDER_UPDATED, {
+      id: existing.id,
+      slug: existing.slug,
+      action: "pool_evicted",
+    });
+
+    return {
+      ok: true,
+      providerId: existing.id,
+      providerSlug: existing.slug,
+      evicted: hadSession,
     };
   }
 }

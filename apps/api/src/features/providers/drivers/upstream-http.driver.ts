@@ -50,7 +50,20 @@ export interface UpstreamHttpConnectionConfig {
   idleTimeoutMs?: number;
 }
 
+export interface ActiveHttpPoolSession {
+  providerId: string;
+  transport: UpstreamTransport.STREAMABLE_HTTP | UpstreamTransport.SSE;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
+}
+
 interface PooledHttpEntry {
+  providerId: string | null;
+  transportType: UpstreamTransport.STREAMABLE_HTTP | UpstreamTransport.SSE;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
   client: Client;
   transport: StreamableHTTPClientTransport | SSEClientTransport;
   fingerprint: string;
@@ -259,6 +272,8 @@ class UpstreamHttpPoolImpl {
       50,
       idleMs && idleMs > 0 ? idleMs : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS,
     );
+    entry.lastUsedAt = Date.now();
+    entry.idleTimeoutMs = effectiveIdle;
     entry.idleTimer = setTimeout(() => {
       log.info({ providerId: key }, "Closing idle HTTP/SSE MCP upstream session");
       void this.evictEntry(key, entry);
@@ -343,7 +358,19 @@ class UpstreamHttpPoolImpl {
               requestInit: { headers },
             });
 
+      const now = Date.now();
+      const effectiveIdle = Math.max(
+        50,
+        config.idleTimeoutMs && config.idleTimeoutMs > 0
+          ? config.idleTimeoutMs
+          : CONFIG.UPSTREAM_HTTP_IDLE_TIMEOUT_MS,
+      );
       const entry: PooledHttpEntry = {
+        providerId: config.providerId ?? null,
+        transportType: config.transport,
+        connectedAt: now,
+        lastUsedAt: now,
+        idleTimeoutMs: effectiveIdle,
         client,
         transport,
         fingerprint,
@@ -518,6 +545,23 @@ class UpstreamHttpPoolImpl {
 
   getPoolSize(): number {
     return this.pool.size;
+  }
+
+  listActiveSessions(): ActiveHttpPoolSession[] {
+    const sessions: ActiveHttpPoolSession[] = [];
+    for (const [key, entry] of this.pool.entries()) {
+      if (entry.closed) continue;
+      const providerId = entry.providerId ?? (key.startsWith("anon:") ? null : key);
+      if (!providerId) continue;
+      sessions.push({
+        providerId,
+        transport: entry.transportType,
+        connectedAt: entry.connectedAt,
+        lastUsedAt: entry.lastUsedAt,
+        idleTimeoutMs: entry.idleTimeoutMs,
+      });
+    }
+    return sessions.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
   }
 
   async evict(providerId: string): Promise<void> {

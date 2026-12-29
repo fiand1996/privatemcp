@@ -5,10 +5,12 @@ import {
   DashboardAnalyticsRange,
   DashboardAttentionKind,
   DashboardAttentionSeverity,
+  JobStatus,
   type AuditAuthType,
   type DashboardAnalyticsResponse,
   type DashboardAttentionItem,
   type DashboardProviderLatencyStat,
+  type DashboardRuntimeResponse,
   type DashboardSummary,
   type DashboardTopClientStat,
   type DashboardTopToolStat,
@@ -22,11 +24,15 @@ import {
 import { CONFIG } from "../../../common/config/index.js";
 import { db } from "../../../common/db/index.js";
 import { auditLogs } from "../../audit/schema/audit.schema.js";
+import { JobsService } from "../../jobs/service/jobs.service.js";
 import { ServersService } from "../../servers/service/servers.service.js";
 import { OAuthService } from "../../oauth/service/oauth.service.js";
 import { ApiKeysService } from "../../api-keys/service/api-keys.service.js";
 import { AuditService } from "../../audit/service/audit.service.js";
 import { McpService } from "../../mcp/service/mcp.service.js";
+import { mcpProviders } from "../../providers/schema/providers.schema.js";
+import { upstreamHttpPool } from "../../providers/drivers/upstream-http.driver.js";
+import { stdioProviderPool } from "../../providers/drivers/stdio-pool.driver.js";
 import { ProvidersService } from "../../providers/service/providers.service.js";
 import { EndpointsService } from "../../endpoints/service/endpoints.service.js";
 
@@ -557,6 +563,63 @@ export class DashboardService {
       topTools,
       topClients,
       providers,
+    };
+  }
+
+  static getRuntime(user: UserProfile): DashboardRuntimeResponse {
+    const rawHttp = upstreamHttpPool.listActiveSessions();
+    const rawStdio = stdioProviderPool.listActiveSessions();
+
+    const providerMetaMap = new Map(
+      db
+        .select({
+          id: mcpProviders.id,
+          name: mcpProviders.name,
+          slug: mcpProviders.slug,
+        })
+        .from(mcpProviders)
+        .all()
+        .map((p) => [p.id, p]),
+    );
+
+    const httpSessions = rawHttp.map((session) => {
+      const meta = providerMetaMap.get(session.providerId);
+      return {
+        providerId: session.providerId,
+        providerName: meta?.name ?? session.providerId,
+        providerSlug: meta?.slug ?? null,
+        transport: session.transport,
+        connectedAt: session.connectedAt,
+        lastUsedAt: session.lastUsedAt,
+        idleTimeoutMs: session.idleTimeoutMs,
+      };
+    });
+
+    const stdioProcesses = rawStdio.map((proc) => {
+      const meta = providerMetaMap.get(proc.providerId);
+      return {
+        providerId: proc.providerId,
+        providerName: meta?.name ?? proc.providerId,
+        providerSlug: meta?.slug ?? null,
+        transport: proc.transport,
+        pid: proc.pid,
+        connectedAt: proc.connectedAt,
+        lastUsedAt: proc.lastUsedAt,
+        idleTimeoutMs: proc.idleTimeoutMs,
+      };
+    });
+
+    const allJobs = JobsService.listForDashboard(user);
+    const runningJobs = allJobs.filter((j) => j.status === JobStatus.RUNNING);
+    const recentFinished = allJobs
+      .filter((j) => j.status !== JobStatus.RUNNING)
+      .slice(0, Math.max(0, 25 - runningJobs.length));
+
+    return {
+      httpSessions,
+      stdioProcesses,
+      jobs: [...runningJobs, ...recentFinished],
+      timestamp: Date.now(),
     };
   }
 }
