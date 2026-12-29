@@ -1,4 +1,8 @@
 import type { AuditLogEntry, AuditStats } from "./audit.js";
+import type {
+  DashboardAttentionKind,
+  DashboardAttentionSeverity,
+} from "./enums.js";
 import type { McpModuleDescriptor, McpToolDescriptor } from "./mcp.js";
 
 export type {
@@ -7,6 +11,17 @@ export type {
   McpToolParameter,
   McpToolRisk,
 } from "./mcp.js";
+
+export interface DashboardAttentionItem {
+  id: string;
+  kind: DashboardAttentionKind;
+  severity: DashboardAttentionSeverity;
+  title: string;
+  detail: string;
+  targetPath: string;
+  count?: number;
+  updatedAt?: number | null;
+}
 
 export interface DashboardSummary {
   servers: {
@@ -26,6 +41,7 @@ export interface DashboardSummary {
   recentLogs: AuditLogEntry[];
   modules: McpModuleDescriptor[];
   tools: McpToolDescriptor[];
+  attention: DashboardAttentionItem[];
 }
 
 export interface MetricsSummary {
