@@ -436,8 +436,7 @@ await server.connect(transport);
   it("shows running/recent background jobs scoped by role, allows output inspection, and enforces cancel RBAC", async () => {
     const adminJob = JobsService.startJob({
       serverId: localServerId,
-      command:
-        `${JSON.stringify(process.execPath)} -e "console.log('admin-job-out'); console.error('admin-job-err'); setTimeout(() => {}, 15000)"`,
+      command: "echo admin-job-out; echo admin-job-err >&2; sleep 15",
       userId: adminUserId,
       userName: "Runtime Admin",
       clientId: "test-client",
@@ -446,16 +445,31 @@ await server.connect(transport);
 
     const operatorJob = JobsService.startJob({
       serverId: localServerId,
-      command:
-        `${JSON.stringify(process.execPath)} -e "console.log('op-job-out'); setTimeout(() => {}, 15000)"`,
+      command: "echo op-job-out; sleep 15",
       userId: operatorUserId,
       userName: "Runtime Operator",
       clientId: "test-client",
       clientName: "Test Client",
     });
 
-    // Wait briefly for initial stdout/stderr flush
-    await new Promise((r) => setTimeout(r, 150));
+    // Poll until stdout/stderr have flushed (avoids fixed-sleep flakiness on slow CI runners)
+    let detail: AsyncJobDetail | null = null;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const detailRes = await fetch(`${baseUrl}/api/v1/jobs/${adminJob.id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(detailRes.status, 200);
+      const body = (await detailRes.json()) as { job: AsyncJobDetail };
+      detail = body.job;
+      if (
+        /admin-job-out/.test(detail.stdout) &&
+        /admin-job-err/.test(detail.stderr)
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
 
     // ADMIN sees both jobs in GET /api/v1/dashboard/runtime
     const adminRt = (await (
@@ -485,12 +499,8 @@ await server.connect(transport);
     );
     assert.equal(viewerCancel.status, 403);
 
-    // Inspect stdout/stderr via GET /api/v1/jobs/:id
-    const detailRes = await fetch(`${baseUrl}/api/v1/jobs/${adminJob.id}`, {
-      headers: { Authorization: `Bearer ${adminToken}` },
-    });
-    assert.equal(detailRes.status, 200);
-    const { job: detail } = (await detailRes.json()) as { job: AsyncJobDetail };
+    // Inspect stdout/stderr captured from GET /api/v1/jobs/:id
+    assert.ok(detail);
     assert.equal(detail.status, JobStatus.RUNNING);
     assert.match(detail.stdout, /admin-job-out/);
     assert.match(detail.stderr, /admin-job-err/);
