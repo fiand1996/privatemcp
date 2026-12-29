@@ -1,8 +1,18 @@
+import { and, eq, gte, lte } from "drizzle-orm";
 import {
+  AuditCategory,
+  AuditStatus,
+  DashboardAnalyticsRange,
   DashboardAttentionKind,
   DashboardAttentionSeverity,
+  type AuditAuthType,
+  type DashboardAnalyticsResponse,
   type DashboardAttentionItem,
+  type DashboardProviderLatencyStat,
   type DashboardSummary,
+  type DashboardTopClientStat,
+  type DashboardTopToolStat,
+  type DashboardTrafficBucket,
   type MetricsSummary,
   ProviderStatus,
   ServerStatus,
@@ -10,6 +20,8 @@ import {
   type UserProfile,
 } from "@repo/contracts";
 import { CONFIG } from "../../../common/config/index.js";
+import { db } from "../../../common/db/index.js";
+import { auditLogs } from "../../audit/schema/audit.schema.js";
 import { ServersService } from "../../servers/service/servers.service.js";
 import { OAuthService } from "../../oauth/service/oauth.service.js";
 import { ApiKeysService } from "../../api-keys/service/api-keys.service.js";
@@ -19,6 +31,28 @@ import { ProvidersService } from "../../providers/service/providers.service.js";
 import { EndpointsService } from "../../endpoints/service/endpoints.service.js";
 
 const API_KEY_EXPIRING_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+function computeLatencyStats(durations: number[]): {
+  avgDurationMs: number;
+  p95DurationMs: number;
+} {
+  if (durations.length === 0) {
+    return { avgDurationMs: 0, p95DurationMs: 0 };
+  }
+  let sum = 0;
+  for (const d of durations) sum += d;
+  const sorted = [...durations].sort((a, b) => a - b);
+  const p95Index = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(sorted.length * 0.95) - 1),
+  );
+  return {
+    avgDurationMs: Math.round(sum / durations.length),
+    p95DurationMs: Math.round(sorted[p95Index]!),
+  };
+}
 
 const SEVERITY_ORDER: Record<DashboardAttentionSeverity, number> = {
   [DashboardAttentionSeverity.DANGER]: 0,
@@ -295,6 +329,234 @@ export class DashboardService {
         denied: auditStats.denied,
         successRate,
       },
+    };
+  }
+
+  static getAnalytics(
+    range: DashboardAnalyticsRange = DashboardAnalyticsRange.LAST_24H,
+    nowMs = Date.now(),
+  ): DashboardAnalyticsResponse {
+    const is7d = range === DashboardAnalyticsRange.LAST_7D;
+    const bucketSizeMs = is7d ? DAY_MS : HOUR_MS;
+    const bucketCount = is7d ? 7 : 24;
+    const currentBucketStart = Math.floor(nowMs / bucketSizeMs) * bucketSizeMs;
+    const from = currentBucketStart - (bucketCount - 1) * bucketSizeMs;
+    const to = nowMs;
+
+    const buckets: DashboardTrafficBucket[] = Array.from(
+      { length: bucketCount },
+      (_, idx) => ({
+        bucketStart: from + idx * bucketSizeMs,
+        total: 0,
+        success: 0,
+        error: 0,
+        denied: 0,
+      }),
+    );
+
+    const rows = db
+      .select({
+        toolName: auditLogs.toolName,
+        providerId: auditLogs.providerId,
+        clientName: auditLogs.clientName,
+        authType: auditLogs.authType,
+        status: auditLogs.status,
+        durationMs: auditLogs.durationMs,
+        createdAt: auditLogs.createdAt,
+      })
+      .from(auditLogs)
+      .where(
+        and(
+          eq(auditLogs.category, AuditCategory.TOOL_CALL),
+          gte(auditLogs.createdAt, from),
+          lte(auditLogs.createdAt, to),
+        ),
+      )
+      .all();
+
+    let totalSuccess = 0;
+    let totalError = 0;
+    let totalDenied = 0;
+    const allDurations: number[] = [];
+
+    const toolAgg = new Map<
+      string,
+      {
+        toolName: string;
+        providerId: string | null;
+        calls: number;
+        errorCount: number;
+        deniedCount: number;
+        durations: number[];
+      }
+    >();
+    const clientAgg = new Map<
+      string,
+      {
+        clientName: string;
+        authType: AuditAuthType;
+        calls: number;
+        errorCount: number;
+        deniedCount: number;
+      }
+    >();
+    const providerAgg = new Map<
+      string,
+      {
+        providerId: string;
+        calls: number;
+        errorCount: number;
+        deniedCount: number;
+        durations: number[];
+      }
+    >();
+
+    for (const row of rows) {
+      const duration = Math.max(
+        0,
+        Number.isFinite(row.durationMs) ? row.durationMs : 0,
+      );
+      allDurations.push(duration);
+
+      const isSuccess = row.status === AuditStatus.SUCCESS;
+      const isError = row.status === AuditStatus.ERROR;
+      const isDenied = row.status === AuditStatus.DENIED;
+
+      if (isSuccess) totalSuccess += 1;
+      else if (isError) totalError += 1;
+      else if (isDenied) totalDenied += 1;
+
+      const bucketIdx = Math.floor((row.createdAt - from) / bucketSizeMs);
+      if (bucketIdx >= 0 && bucketIdx < bucketCount) {
+        const bucket = buckets[bucketIdx]!;
+        bucket.total += 1;
+        if (isSuccess) bucket.success += 1;
+        else if (isError) bucket.error += 1;
+        else if (isDenied) bucket.denied += 1;
+      }
+
+      const providerId = row.providerId?.trim() || null;
+      const toolKey = `${providerId ?? ""}::${row.toolName}`;
+      let toolEntry = toolAgg.get(toolKey);
+      if (!toolEntry) {
+        toolEntry = {
+          toolName: row.toolName,
+          providerId,
+          calls: 0,
+          errorCount: 0,
+          deniedCount: 0,
+          durations: [],
+        };
+        toolAgg.set(toolKey, toolEntry);
+      }
+      toolEntry.calls += 1;
+      if (isError) toolEntry.errorCount += 1;
+      if (isDenied) toolEntry.deniedCount += 1;
+      toolEntry.durations.push(duration);
+
+      const clientName = row.clientName?.trim() || "Unknown client";
+      const clientKey = `${row.authType}::${clientName}`;
+      let clientEntry = clientAgg.get(clientKey);
+      if (!clientEntry) {
+        clientEntry = {
+          clientName,
+          authType: row.authType,
+          calls: 0,
+          errorCount: 0,
+          deniedCount: 0,
+        };
+        clientAgg.set(clientKey, clientEntry);
+      }
+      clientEntry.calls += 1;
+      if (isError) clientEntry.errorCount += 1;
+      if (isDenied) clientEntry.deniedCount += 1;
+
+      const providerKey = providerId ?? "unknown";
+      let provEntry = providerAgg.get(providerKey);
+      if (!provEntry) {
+        provEntry = {
+          providerId: providerKey,
+          calls: 0,
+          errorCount: 0,
+          deniedCount: 0,
+          durations: [],
+        };
+        providerAgg.set(providerKey, provEntry);
+      }
+      provEntry.calls += 1;
+      if (isError) provEntry.errorCount += 1;
+      if (isDenied) provEntry.deniedCount += 1;
+      provEntry.durations.push(duration);
+    }
+
+    const totalLatency = computeLatencyStats(allDurations);
+
+    const topTools: DashboardTopToolStat[] = Array.from(toolAgg.values())
+      .map((entry) => {
+        const latency = computeLatencyStats(entry.durations);
+        return {
+          toolName: entry.toolName,
+          providerId: entry.providerId,
+          calls: entry.calls,
+          errorCount: entry.errorCount,
+          deniedCount: entry.deniedCount,
+          avgDurationMs: latency.avgDurationMs,
+          p95DurationMs: latency.p95DurationMs,
+        };
+      })
+      .sort((a, b) => {
+        if (b.calls !== a.calls) return b.calls - a.calls;
+        if (b.avgDurationMs !== a.avgDurationMs) {
+          return b.avgDurationMs - a.avgDurationMs;
+        }
+        return a.toolName.localeCompare(b.toolName);
+      })
+      .slice(0, 10);
+
+    const topClients: DashboardTopClientStat[] = Array.from(clientAgg.values())
+      .sort((a, b) => {
+        if (b.calls !== a.calls) return b.calls - a.calls;
+        return a.clientName.localeCompare(b.clientName);
+      })
+      .slice(0, 10);
+
+    const providers: DashboardProviderLatencyStat[] = Array.from(
+      providerAgg.values(),
+    )
+      .map((entry) => {
+        const latency = computeLatencyStats(entry.durations);
+        return {
+          providerId: entry.providerId,
+          calls: entry.calls,
+          errorCount: entry.errorCount,
+          deniedCount: entry.deniedCount,
+          avgDurationMs: latency.avgDurationMs,
+          p95DurationMs: latency.p95DurationMs,
+        };
+      })
+      .sort((a, b) => {
+        if (b.calls !== a.calls) return b.calls - a.calls;
+        return a.providerId.localeCompare(b.providerId);
+      })
+      .slice(0, 10);
+
+    return {
+      range,
+      from,
+      to,
+      bucketSizeMs,
+      totals: {
+        calls: rows.length,
+        success: totalSuccess,
+        error: totalError,
+        denied: totalDenied,
+        avgDurationMs: totalLatency.avgDurationMs,
+        p95DurationMs: totalLatency.p95DurationMs,
+      },
+      buckets,
+      topTools,
+      topClients,
+      providers,
     };
   }
 }

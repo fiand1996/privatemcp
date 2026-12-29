@@ -135,6 +135,13 @@ export function buildOpenApiSpec() {
       "/api/v1/dashboard/summary": {
         get: { summary: "Aggregated dashboard summary", tags: ["Dashboard"] },
       },
+      "/api/v1/dashboard/analytics": {
+        get: {
+          summary:
+            "Tool call traffic buckets, latency percentiles, top tools, and top clients (range=24h|7d)",
+          tags: ["Dashboard"],
+        },
+      },
     },
   };
 }

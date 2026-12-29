@@ -1,5 +1,7 @@
 import type { AuditLogEntry, AuditStats } from "./audit.js";
 import type {
+  AuditAuthType,
+  DashboardAnalyticsRange,
   DashboardAttentionKind,
   DashboardAttentionSeverity,
 } from "./enums.js";
@@ -81,4 +83,58 @@ export interface MetricsSummary {
     denied: number;
     successRate: number;
   };
+}
+
+export interface DashboardTrafficBucket {
+  bucketStart: number;
+  total: number;
+  success: number;
+  error: number;
+  denied: number;
+}
+
+export interface DashboardTopToolStat {
+  toolName: string;
+  providerId: string | null;
+  calls: number;
+  errorCount: number;
+  deniedCount: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+}
+
+export interface DashboardTopClientStat {
+  clientName: string;
+  authType: AuditAuthType;
+  calls: number;
+  errorCount: number;
+  deniedCount: number;
+}
+
+export interface DashboardProviderLatencyStat {
+  providerId: string;
+  calls: number;
+  errorCount: number;
+  deniedCount: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+}
+
+export interface DashboardAnalyticsResponse {
+  range: DashboardAnalyticsRange;
+  from: number;
+  to: number;
+  bucketSizeMs: number;
+  totals: {
+    calls: number;
+    success: number;
+    error: number;
+    denied: number;
+    avgDurationMs: number;
+    p95DurationMs: number;
+  };
+  buckets: DashboardTrafficBucket[];
+  topTools: DashboardTopToolStat[];
+  topClients: DashboardTopClientStat[];
+  providers: DashboardProviderLatencyStat[];
 }
