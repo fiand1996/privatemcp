@@ -313,4 +313,26 @@ export class ProvidersController {
       next(err);
     }
   }
+
+  static async evictPool(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> {
+    try {
+      const id = String(req.params.id);
+      const result = await ProvidersService.evictPool(id);
+      AuditService.recordAdminMutation({
+        actor: req.dashboardUser,
+        action: "provider.pool.evicted",
+        targetType: "provider",
+        targetId: result.providerId,
+        providerId: result.providerSlug,
+        details: { evicted: result.evicted },
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
 }

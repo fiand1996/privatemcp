@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import type { DiscoveredUpstreamTool } from "@repo/contracts";
+import {
+  UpstreamTransport,
+  type DiscoveredUpstreamTool,
+} from "@repo/contracts";
 import { CONFIG } from "../../../common/config/index.js";
 import { ForbiddenError } from "../../../common/errors/index.js";
 import { createScopedLogger } from "../../../common/logger/index.js";
@@ -28,7 +31,20 @@ export interface StdioConnectionConfig {
   idleTimeoutMs: number;
 }
 
+export interface ActiveStdioPoolProcess {
+  providerId: string;
+  transport: UpstreamTransport.STDIO;
+  pid: number | null;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
+}
+
 interface PooledStdioEntry {
+  providerId: string;
+  connectedAt: number;
+  lastUsedAt: number;
+  idleTimeoutMs: number;
   client: Client;
   transport: StdioClientTransport;
   fingerprint: string;
@@ -105,6 +121,8 @@ class StdioProviderPoolImpl {
       clearTimeout(entry.idleTimer);
     }
     const effectiveIdle = Math.max(5_000, idleMs || CONFIG.STDIO_IDLE_TIMEOUT_MS);
+    entry.lastUsedAt = Date.now();
+    entry.idleTimeoutMs = effectiveIdle;
     entry.idleTimer = setTimeout(() => {
       log.info({ providerId }, "Closing idle stdio MCP provider process");
       void this.evict(providerId);
@@ -154,7 +172,16 @@ class StdioProviderPoolImpl {
         { capabilities: {} },
       );
 
+      const now = Date.now();
+      const effectiveIdle = Math.max(
+        5_000,
+        config.idleTimeoutMs || CONFIG.STDIO_IDLE_TIMEOUT_MS,
+      );
       const entry: PooledStdioEntry = {
+        providerId: config.providerId,
+        connectedAt: now,
+        lastUsedAt: now,
+        idleTimeoutMs: effectiveIdle,
         client,
         transport,
         fingerprint,
@@ -296,6 +323,27 @@ class StdioProviderPoolImpl {
 
   getStderrTail(providerId: string): string[] {
     return [...(this.lastStderr.get(providerId) ?? [])];
+  }
+
+  hasSession(providerId: string): boolean {
+    const entry = this.pool.get(providerId);
+    return Boolean(entry && !entry.closed);
+  }
+
+  listActiveSessions(): ActiveStdioPoolProcess[] {
+    const processes: ActiveStdioPoolProcess[] = [];
+    for (const entry of this.pool.values()) {
+      if (entry.closed) continue;
+      processes.push({
+        providerId: entry.providerId,
+        transport: UpstreamTransport.STDIO,
+        pid: entry.transport.pid ?? null,
+        connectedAt: entry.connectedAt,
+        lastUsedAt: entry.lastUsedAt,
+        idleTimeoutMs: entry.idleTimeoutMs,
+      });
+    }
+    return processes.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
   }
 
   async evict(providerId: string): Promise<void> {

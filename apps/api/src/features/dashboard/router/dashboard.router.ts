@@ -11,6 +11,7 @@ export const dashboardRouter = Router();
 dashboardRouter.use(requireDashboardAuth);
 dashboardRouter.get("/summary", DashboardController.summary);
 dashboardRouter.get("/analytics", DashboardController.analytics);
+dashboardRouter.get("/runtime", DashboardController.runtime);
 
 const metricsLimiter = createRateLimiter({
   windowMs: 60_000,

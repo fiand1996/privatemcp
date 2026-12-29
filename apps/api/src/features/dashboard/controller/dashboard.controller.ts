@@ -16,6 +16,10 @@ export class DashboardController {
     }
   }
 
+  static runtime(req: Request, res: Response): void {
+    res.json(DashboardService.getRuntime(req.dashboardUser!));
+  }
+
   static metricsSummary(_req: Request, res: Response): void {
     res.json(DashboardService.getMetricsSummary());
   }
