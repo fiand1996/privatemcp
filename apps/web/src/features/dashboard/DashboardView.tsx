@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Activity,
@@ -21,11 +21,14 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  AuditCategory,
   AuditStatus,
+  DashboardAnalyticsRange,
   DashboardAttentionKind,
   DashboardAttentionSeverity,
   SseEventType,
   type AuditLogEntry,
+  type DashboardAnalyticsResponse,
   type DashboardAttentionItem,
   type DashboardSummary,
 } from "@repo/contracts";
@@ -38,6 +41,7 @@ import { Button } from "../../common/components/ui/Button";
 import { Card } from "../../common/components/ui/Card";
 import { Skeleton } from "../../common/components/ui/Skeleton";
 import { cn, formatRelativeTime } from "../../common/lib/utils";
+import { TrafficAnalyticsCard } from "./TrafficAnalyticsCard";
 
 type SummaryTab = "audit" | "tools";
 
@@ -149,9 +153,39 @@ export function DashboardView() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [analytics, setAnalytics] =
+    useState<DashboardAnalyticsResponse | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(true);
+  const [analyticsRange, setAnalyticsRange] = useState<DashboardAnalyticsRange>(
+    DashboardAnalyticsRange.LAST_24H,
+  );
+  const analyticsDebounceRef = useRef<number | null>(null);
+  const analyticsReqIdRef = useRef(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<SummaryTab>("audit");
   const [showAllAttention, setShowAllAttention] = useState(false);
+
+  const loadAnalytics = useCallback(
+    async (range: DashboardAnalyticsRange, silent = false) => {
+      const reqId = ++analyticsReqIdRef.current;
+      if (!silent) setAnalyticsLoading(true);
+      try {
+        const data = await apiRequest<DashboardAnalyticsResponse>(
+          `/dashboard/analytics?range=${encodeURIComponent(range)}`,
+        );
+        if (reqId === analyticsReqIdRef.current) {
+          setAnalytics(data);
+        }
+      } catch {
+        // Summary toast handles explicit refresh failures
+      } finally {
+        if (!silent && reqId === analyticsReqIdRef.current) {
+          setAnalyticsLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   const loadSummary = useCallback(
     async (withSpinner = false) => {
@@ -174,6 +208,28 @@ export function DashboardView() {
   useEffect(() => {
     void loadSummary();
   }, [loadSummary]);
+
+  useEffect(() => {
+    void loadAnalytics(analyticsRange);
+  }, [analyticsRange, loadAnalytics]);
+
+  useEffect(() => {
+    return () => {
+      if (analyticsDebounceRef.current !== null) {
+        window.clearTimeout(analyticsDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleAnalyticsRefresh = useCallback(() => {
+    if (analyticsDebounceRef.current !== null) {
+      window.clearTimeout(analyticsDebounceRef.current);
+    }
+    analyticsDebounceRef.current = window.setTimeout(() => {
+      analyticsDebounceRef.current = null;
+      void loadAnalytics(analyticsRange, true);
+    }, 1500);
+  }, [analyticsRange, loadAnalytics]);
 
   useSSE({
     [SseEventType.AUDIT_LOG_CREATED]: (payload) => {
@@ -200,6 +256,9 @@ export function DashboardView() {
             }
           : prev,
       );
+      if (entry.category === AuditCategory.TOOL_CALL) {
+        scheduleAnalyticsRefresh();
+      }
     },
     [SseEventType.SERVER_STATUS_UPDATED]: () => void loadSummary(),
     [SseEventType.TOKEN_REVOKED]: () => void loadSummary(),
@@ -276,7 +335,10 @@ export function DashboardView() {
           variant="secondary"
           size="sm"
           disabled={refreshing}
-          onClick={() => void loadSummary(true)}
+          onClick={() => {
+            void loadSummary(true);
+            void loadAnalytics(analyticsRange, true);
+          }}
           className="shrink-0 self-start sm:self-auto"
         >
           <RefreshCw
@@ -580,6 +642,14 @@ export function DashboardView() {
           </div>
         </div>
       </Card>
+
+      {/* Activity & Latency Analytics Card */}
+      <TrafficAnalyticsCard
+        analytics={analytics}
+        loading={analyticsLoading}
+        range={analyticsRange}
+        onRangeChange={setAnalyticsRange}
+      />
 
       {/* Main 2-Column Workspace Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">

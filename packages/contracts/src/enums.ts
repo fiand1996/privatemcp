@@ -343,3 +343,13 @@ export const DASHBOARD_ATTENTION_SEVERITIES = [
   DashboardAttentionSeverity.WARNING,
   DashboardAttentionSeverity.INFO,
 ] as const;
+
+export enum DashboardAnalyticsRange {
+  LAST_24H = "24h",
+  LAST_7D = "7d",
+}
+
+export const DASHBOARD_ANALYTICS_RANGES = [
+  DashboardAnalyticsRange.LAST_24H,
+  DashboardAnalyticsRange.LAST_7D,
+] as const;
