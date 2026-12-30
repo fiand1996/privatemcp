@@ -159,7 +159,7 @@ export class ApiKeysService {
       createdAt: created.createdAt,
     };
 
-    sseManager.broadcast(SseEventType.API_KEY_UPDATED, {
+    sseManager.sendToUserAndAdmins(record.userId, SseEventType.API_KEY_UPDATED, {
       id: record.id,
       action: "created",
     });
@@ -282,10 +282,14 @@ export class ApiKeysService {
       .where(eq(apiKeys.id, id))
       .run();
 
-    sseManager.broadcast(SseEventType.API_KEY_UPDATED, {
-      id,
-      action: "revoked",
-    });
+    sseManager.sendToUserAndAdmins(
+      existing.userId,
+      SseEventType.API_KEY_UPDATED,
+      {
+        id,
+        action: "revoked",
+      },
+    );
   }
 
   static remove(id: string, user: UserProfile): void {
@@ -299,10 +303,14 @@ export class ApiKeysService {
 
     db.delete(apiKeys).where(eq(apiKeys.id, id)).run();
 
-    sseManager.broadcast(SseEventType.API_KEY_UPDATED, {
-      id,
-      action: "deleted",
-    });
+    sseManager.sendToUserAndAdmins(
+      existing.userId,
+      SseEventType.API_KEY_UPDATED,
+      {
+        id,
+        action: "deleted",
+      },
+    );
   }
 
   static getCounts(): { active: number; total: number } {

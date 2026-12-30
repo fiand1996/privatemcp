@@ -1,5 +1,5 @@
 import type { Response } from "express";
-import { SseEventType } from "@repo/contracts";
+import { SseEventType, UserRole } from "@repo/contracts";
 import { createScopedLogger } from "../logger/index.js";
 
 const log = createScopedLogger("SSE");
@@ -7,6 +7,7 @@ const log = createScopedLogger("SSE");
 interface SseClient {
   id: string;
   userId: string;
+  role: UserRole;
   res: Response;
   heartbeat: NodeJS.Timeout;
 }
@@ -17,7 +18,7 @@ class SseManager {
   private clients = new Map<string, SseClient>();
   private counter = 0;
 
-  addClient(userId: string, res: Response): string {
+  addClient(userId: string, role: UserRole, res: Response): string {
     // Evict oldest connections for this user if they exceed the cap
     const existingForUser = Array.from(this.clients.values()).filter(
       (c) => c.userId === userId,
@@ -49,14 +50,14 @@ class SseManager {
       }
     }, 25000);
 
-    this.clients.set(id, { id, userId, res, heartbeat });
+    this.clients.set(id, { id, userId, role, res, heartbeat });
     this.writeEvent(res, SseEventType.CONNECTED, { clientId: id, timestamp: Date.now() });
 
     res.on("close", () => {
       this.removeClient(id);
     });
 
-    log.debug({ clientId: id, userId, active: this.clients.size }, "SSE client connected");
+    log.debug({ clientId: id, userId, role, active: this.clients.size }, "SSE client connected");
     return id;
   }
 
@@ -81,6 +82,35 @@ class SseManager {
   sendToUser<T>(userId: string, type: SseEventType, payload: T): void {
     for (const [id, client] of this.clients) {
       if (client.userId !== userId) continue;
+      try {
+        this.writeEvent(client.res, type, payload);
+      } catch {
+        this.removeClient(id);
+      }
+    }
+  }
+
+  sendToUserAndAdmins<T>(userId: string, type: SseEventType, payload: T): void {
+    for (const [id, client] of this.clients) {
+      if (client.role !== UserRole.ADMIN && client.userId !== userId) continue;
+      try {
+        this.writeEvent(client.res, type, payload);
+      } catch {
+        this.removeClient(id);
+      }
+    }
+  }
+
+  sendToUsersAndAdmins<T>(
+    userIds: Iterable<string>,
+    type: SseEventType,
+    payload: T,
+  ): void {
+    const allowed = new Set(userIds);
+    for (const [id, client] of this.clients) {
+      if (client.role !== UserRole.ADMIN && !allowed.has(client.userId)) {
+        continue;
+      }
       try {
         this.writeEvent(client.res, type, payload);
       } catch {

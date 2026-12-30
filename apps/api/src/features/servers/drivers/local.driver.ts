@@ -493,7 +493,7 @@ export class LocalServerDriver implements ServerExecutor {
   async searchFiles(options: SearchFilesOptions): Promise<SearchFilesResult> {
     const maxResults = Math.max(1, Math.min(options.maxResults ?? 100, 500));
     const grepArgs = [
-      "-rn",
+      "-rnH",
       "--binary-files=without-match",
       "--exclude-dir=.git",
       "--exclude-dir=node_modules",

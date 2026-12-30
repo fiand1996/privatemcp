@@ -143,7 +143,11 @@ export class JobsService {
       job.exitCode = exitCode;
       job.errorMessage = errorMessage;
       job.finishedAt = Date.now();
-      sseManager.broadcast(SseEventType.JOB_UPDATED, toRecord(job));
+      sseManager.sendToUserAndAdmins(
+        job.userId,
+        SseEventType.JOB_UPDATED,
+        toRecord(job),
+      );
     };
 
     const handle = executor.startBackgroundExec(
@@ -214,7 +218,7 @@ export class JobsService {
     pruneOldJobs();
 
     const rec = toRecord(jobRef);
-    sseManager.broadcast(SseEventType.JOB_UPDATED, rec);
+    sseManager.sendToUserAndAdmins(jobRef.userId, SseEventType.JOB_UPDATED, rec);
     return rec;
   }
 
@@ -256,7 +260,11 @@ export class JobsService {
       job.status = JobStatus.CANCELLED;
       job.finishedAt = Date.now();
       job.errorMessage = "Cancelled by user";
-      sseManager.broadcast(SseEventType.JOB_UPDATED, toRecord(job));
+      sseManager.sendToUserAndAdmins(
+        job.userId,
+        SseEventType.JOB_UPDATED,
+        toRecord(job),
+      );
     }
     return toRecord(job);
   }
@@ -293,7 +301,11 @@ export class JobsService {
       job.status = JobStatus.CANCELLED;
       job.finishedAt = Date.now();
       job.errorMessage = `Cancelled by ${actor.name}`;
-      sseManager.broadcast(SseEventType.JOB_UPDATED, toRecord(job));
+      sseManager.sendToUserAndAdmins(
+        job.userId,
+        SseEventType.JOB_UPDATED,
+        toRecord(job),
+      );
     }
     return toRecord(job);
   }
@@ -311,7 +323,11 @@ export class JobsService {
       job.status = JobStatus.CANCELLED;
       job.finishedAt = Date.now();
       job.errorMessage = reason;
-      sseManager.broadcast(SseEventType.JOB_UPDATED, toRecord(job));
+      sseManager.sendToUserAndAdmins(
+        job.userId,
+        SseEventType.JOB_UPDATED,
+        toRecord(job),
+      );
       cancelled += 1;
     }
     return cancelled;

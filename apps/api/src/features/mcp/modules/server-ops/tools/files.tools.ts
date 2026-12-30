@@ -96,7 +96,7 @@ export const fileTools = [
     name: "search_files",
     title: "Search File Contents (Grep)",
     description:
-      "Recursively search text or regex patterns in files under a directory on an authorized server.",
+      "Search text or regex patterns in a single file or recursively under a directory on an authorized server.",
     requiredScope: McpScope.READ,
     readonlyAvailable: true,
     risk: "low",

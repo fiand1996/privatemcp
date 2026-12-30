@@ -1176,7 +1176,9 @@ export class OAuthService {
       .where(eq(oauthTokens.id, tokenId))
       .run();
 
-    sseManager.broadcast(SseEventType.TOKEN_REVOKED, { tokenId });
+    sseManager.sendToUserAndAdmins(existing.userId, SseEventType.TOKEN_REVOKED, {
+      tokenId,
+    });
 
     AuditService.recordAdminMutation({
       actor,
@@ -1207,15 +1209,41 @@ export class OAuthService {
 
   static deleteClient(clientId: string): void {
     const now = Date.now();
-    db.transaction((tx) => {
+    const affectedUserIds = db.transaction((tx) => {
+      const owners = tx
+        .select({ userId: oauthTokens.userId })
+        .from(oauthTokens)
+        .where(
+          and(
+            eq(oauthTokens.clientId, clientId),
+            isNull(oauthTokens.revokedAt),
+          ),
+        )
+        .all()
+        .map((r) => r.userId);
+
       tx.update(oauthTokens)
         .set({ revokedAt: now })
         .where(eq(oauthTokens.clientId, clientId))
         .run();
+      tx.delete(oauthAuthCodes)
+        .where(eq(oauthAuthCodes.clientId, clientId))
+        .run();
+      tx.delete(oauthConsentRequests)
+        .where(eq(oauthConsentRequests.clientId, clientId))
+        .run();
       tx.delete(oauthClients)
         .where(eq(oauthClients.clientId, clientId))
         .run();
+
+      return owners;
     });
+
+    sseManager.sendToUsersAndAdmins(
+      affectedUserIds,
+      SseEventType.TOKEN_REVOKED,
+      { clientId },
+    );
   }
 
   static listTokens(actor: UserProfile): OAuthTokenRecord[] {
@@ -1267,10 +1295,17 @@ export class OAuthService {
   static countActiveTokens(): number {
     const now = Date.now();
     const rows = db
-      .select()
+      .select({
+        expiresAt: oauthTokens.expiresAt,
+        refreshExpiresAt: oauthTokens.refreshExpiresAt,
+      })
       .from(oauthTokens)
       .where(isNull(oauthTokens.revokedAt))
       .all();
-    return rows.filter((r) => r.expiresAt > now).length;
+    return rows.filter(
+      (r) =>
+        r.expiresAt > now ||
+        (r.refreshExpiresAt !== null && r.refreshExpiresAt > now),
+    ).length;
   }
 }
