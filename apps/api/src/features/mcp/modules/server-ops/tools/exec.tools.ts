@@ -10,7 +10,7 @@ export const execTools = [
     name: "exec_command",
     title: "Execute Shell Command",
     description:
-      "Execute a shell command on an authorized server (requires mcp:exec).",
+      "Execute a shell command on an authorized server (requires mcp:exec). Note: path guardrails apply to cwd only and do not sandbox shell expressions.",
     requiredScope: McpScope.EXEC,
     readonlyAvailable: false,
     risk: "high",
@@ -54,7 +54,7 @@ export const execTools = [
     name: "exec_async",
     title: "Start Async Background Command",
     description:
-      "Start a long-running shell command in the background (up to 30 min) and return a job_id immediately (requires mcp:exec).",
+      "Start a long-running shell command in the background (up to 30 min) and return a job_id immediately (requires mcp:exec). Note: path guardrails apply to cwd only and do not sandbox shell expressions.",
     requiredScope: McpScope.EXEC,
     readonlyAvailable: false,
     risk: "high",

@@ -15,8 +15,9 @@ import {
   fileRevisions,
   servers,
 } from "../schema/servers.schema.js";
+import { CONFIG } from "../../../common/config/index.js";
 import { decryptSecret, encryptSecret, randomId } from "../../../common/crypto/index.js";
-import { AppError, NotFoundError } from "../../../common/errors/index.js";
+import { AppError, ForbiddenError, NotFoundError } from "../../../common/errors/index.js";
 import { sseManager } from "../../../common/sse/sse-manager.js";
 import { LocalServerDriver } from "../drivers/local.driver.js";
 import { SshServerDriver } from "../drivers/ssh.driver.js";
@@ -61,6 +62,8 @@ function toServerRecord(row: typeof servers.$inferSelect): ServerRecord {
 
 export class ServersService {
   static ensureDefaultLocalServer(): void {
+    if (!CONFIG.ENABLE_LOCAL_SERVER) return;
+
     const total = db.select({ c: count() }).from(servers).get()?.c ?? 0;
     if (total > 0) return;
 
@@ -132,6 +135,12 @@ export class ServersService {
   }
 
   static create(input: CreateServerDto): ServerRecord {
+    if (input.driver === ServerDriver.LOCAL && !CONFIG.ENABLE_LOCAL_SERVER) {
+      throw new ForbiddenError(
+        "Local server driver is disabled (ENABLE_LOCAL_SERVER=false). Set ENABLE_LOCAL_SERVER=true to opt in, or register an SSH server with a dedicated OS user.",
+      );
+    }
+
     if (input.driver === ServerDriver.SSH && (!input.host || !input.username)) {
       throw new AppError(
         "SSH servers require host and username",
@@ -270,6 +279,11 @@ export class ServersService {
 
     const record = toServerRecord(row);
     if (row.driver === ServerDriver.LOCAL) {
+      if (!CONFIG.ENABLE_LOCAL_SERVER) {
+        throw new ForbiddenError(
+          "Local server driver is disabled (ENABLE_LOCAL_SERVER=false). Set ENABLE_LOCAL_SERVER=true to opt in, or migrate this host to SSH.",
+        );
+      }
       return { record, executor: new LocalServerDriver() };
     }
 

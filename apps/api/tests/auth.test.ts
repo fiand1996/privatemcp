@@ -5,6 +5,7 @@ import http from "node:http";
 import { UserRole } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.OIDC_ISSUER_URL = "";
 process.env.OIDC_CLIENT_ID = "";
 process.env.JWT_SECRET = "test-local-auth-jwt-secret-12345678901234567890";

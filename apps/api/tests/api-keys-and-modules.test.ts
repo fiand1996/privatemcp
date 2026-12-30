@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpAuthType, McpScope, UserRole } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 
 const { db, runMigrations } = await import("../src/common/db/index.js");

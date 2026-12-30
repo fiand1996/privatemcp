@@ -2,9 +2,92 @@ import { z } from "zod";
 import { McpScope } from "@repo/contracts";
 import { ServersService } from "../../../../servers/service/servers.service.js";
 import { PolicyService } from "../../../../servers/service/policy.service.js";
-import { RevisionsService } from "../../../../servers/service/revisions.service.js";
+import {
+  MAX_SNAPSHOT_BYTES,
+  RevisionsService,
+} from "../../../../servers/service/revisions.service.js";
+import type { ServerExecutor } from "../../../../servers/drivers/server-driver.interface.js";
 import { defineTool } from "../../../core/define-module.js";
 import { assertServerAllowed } from "../helpers.js";
+
+function isNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: string | number } | null)?.code;
+  if (code === "ENOENT" || code === 2) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bENOENT\b|no such file/i.test(msg);
+}
+
+function isDirectoryError(err: unknown): boolean {
+  const code = (err as { code?: string | number } | null)?.code;
+  if (code === "EISDIR") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bEISDIR\b|is a directory/i.test(msg);
+}
+
+function isFileTooLargeError(err: unknown): boolean {
+  const code = (err as { code?: string | number } | null)?.code;
+  if (code === "FILE_TOO_LARGE") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /exceeds maximum.*limit/i.test(msg);
+}
+
+async function capturePreMutationSnapshot(params: {
+  serverId: string;
+  resolvedPath: string;
+  executor: Pick<ServerExecutor, "readFileBuffer">;
+  operation: string;
+  userId?: string | null;
+  userName?: string | null;
+  skipBackup: boolean;
+  allowMissing: boolean;
+  allowDirectory: boolean;
+}): Promise<string | null> {
+  if (params.skipBackup) {
+    return null;
+  }
+
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await params.executor.readFileBuffer(
+      params.resolvedPath,
+      MAX_SNAPSHOT_BYTES,
+    );
+  } catch (err: unknown) {
+    if (isNotFoundError(err)) {
+      if (params.allowMissing) return null;
+      throw err;
+    }
+    if (isDirectoryError(err) && params.allowDirectory) {
+      return null;
+    }
+    if (isFileTooLargeError(err)) {
+      throw new Error(
+        `Backup snapshot aborted: existing file '${params.resolvedPath}' exceeds the ${MAX_SNAPSHOT_BYTES}-byte snapshot limit. Re-run with skip_backup: true to proceed without a backup.`,
+      );
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Backup snapshot failed for existing file '${params.resolvedPath}': ${msg}. Re-run with skip_backup: true to proceed without a backup.`,
+    );
+  }
+
+  const revisionId = RevisionsService.createSnapshot({
+    serverId: params.serverId,
+    path: params.resolvedPath,
+    previousContent: rawBytes,
+    operation: params.operation,
+    userId: params.userId,
+    userName: params.userName,
+  });
+
+  if (!revisionId) {
+    throw new Error(
+      `Backup snapshot aborted: existing file '${params.resolvedPath}' exceeds the ${MAX_SNAPSHOT_BYTES}-byte snapshot limit. Re-run with skip_backup: true to proceed without a backup.`,
+    );
+  }
+
+  return revisionId;
+}
 
 export const fileTools = [
   defineTool({
@@ -245,6 +328,12 @@ export const fileTools = [
         .describe(
           "Replace all occurrences (default false = require unique match)",
         ),
+      skip_backup: z
+        .boolean()
+        .optional()
+        .describe(
+          "Explicitly allow proceeding without a backup snapshot if the existing file exceeds 512 KiB or cannot be snapshotted (default false)",
+        ),
     },
     exampleArgs: {
       server_id: "srv_local",
@@ -252,7 +341,14 @@ export const fileTools = [
       old_text: "proxy_pass http://127.0.0.1:3000;",
       new_text: "proxy_pass http://127.0.0.1:3400;",
     },
-    auditMeta: ({ server_id, path, old_text, new_text, replace_all }) => ({
+    auditMeta: ({
+      server_id,
+      path,
+      old_text,
+      new_text,
+      replace_all,
+      skip_backup,
+    }) => ({
       serverId: server_id,
       args: {
         server_id,
@@ -260,29 +356,30 @@ export const fileTools = [
         oldTextLength: old_text.length,
         newTextLength: new_text.length,
         replace_all: Boolean(replace_all),
+        skip_backup: Boolean(skip_backup),
       },
     }),
-    handler: async ({ server_id, path, old_text, new_text, replace_all }, ctx) => {
+    handler: async (
+      { server_id, path, old_text, new_text, replace_all, skip_backup },
+      ctx,
+    ) => {
       const { record, executor } = ServersService.getExecutor(server_id);
       const resolvedPath = await PolicyService.assertRealPathAllowed(
         record,
         executor,
         path,
       );
-      let revisionId: string | null = null;
-      try {
-        const previousContent = await executor.readFile(resolvedPath);
-        revisionId = RevisionsService.createSnapshot({
-          serverId: server_id,
-          path: resolvedPath,
-          previousContent,
-          operation: "edit_file",
-          userId: ctx.token.userId,
-          userName: ctx.token.userName,
-        });
-      } catch {
-        // ignore snapshot errors on unreadable files
-      }
+      const revisionId = await capturePreMutationSnapshot({
+        serverId: server_id,
+        resolvedPath,
+        executor,
+        operation: "edit_file",
+        userId: ctx.token.userId,
+        userName: ctx.token.userName,
+        skipBackup: Boolean(skip_backup),
+        allowMissing: false,
+        allowDirectory: false,
+      });
       const editRes = await executor.editFile(resolvedPath, {
         oldText: old_text,
         newText: new_text,
@@ -310,37 +407,45 @@ export const fileTools = [
       server_id: z.string().describe("Target server ID"),
       path: z.string().describe("Absolute file path to write"),
       content: z.string().describe("File contents"),
+      skip_backup: z
+        .boolean()
+        .optional()
+        .describe(
+          "Explicitly allow overwriting an existing file without a backup snapshot if it exceeds 512 KiB or cannot be snapshotted (default false)",
+        ),
     },
     exampleArgs: {
       server_id: "srv_local",
       path: "/tmp/example.txt",
       content: "Hello from PrivateMCP\n",
     },
-    auditMeta: ({ server_id, path, content }) => ({
+    auditMeta: ({ server_id, path, content, skip_backup }) => ({
       serverId: server_id,
-      args: { server_id, path, contentLength: content.length },
+      args: {
+        server_id,
+        path,
+        contentLength: content.length,
+        skip_backup: Boolean(skip_backup),
+      },
     }),
-    handler: async ({ server_id, path, content }, ctx) => {
+    handler: async ({ server_id, path, content, skip_backup }, ctx) => {
       const { record, executor } = ServersService.getExecutor(server_id);
       const resolvedPath = await PolicyService.assertRealPathAllowed(
         record,
         executor,
         path,
       );
-      let revisionId: string | null = null;
-      try {
-        const previousContent = await executor.readFile(resolvedPath);
-        revisionId = RevisionsService.createSnapshot({
-          serverId: server_id,
-          path: resolvedPath,
-          previousContent,
-          operation: "write_file",
-          userId: ctx.token.userId,
-          userName: ctx.token.userName,
-        });
-      } catch {
-        // new file (no previous version to snapshot)
-      }
+      const revisionId = await capturePreMutationSnapshot({
+        serverId: server_id,
+        resolvedPath,
+        executor,
+        operation: "write_file",
+        userId: ctx.token.userId,
+        userName: ctx.token.userName,
+        skipBackup: Boolean(skip_backup),
+        allowMissing: true,
+        allowDirectory: false,
+      });
       await executor.writeFile(resolvedPath, content);
       return {
         ok: true,
@@ -386,7 +491,7 @@ export const fileTools = [
           revisions: RevisionsService.list(server_id, path),
         };
       }
-      const { record: rev, previousContent } =
+      const { record: rev, previousBuffer } =
         RevisionsService.getById(revision_id);
       if (rev.serverId !== server_id) {
         throw new Error(
@@ -399,12 +504,12 @@ export const fileTools = [
         executor,
         rev.path,
       );
-      await executor.writeFile(resolvedPath, previousContent);
+      await executor.writeFileBuffer(resolvedPath, previousBuffer);
       return {
         ok: true,
         restoredRevisionId: rev.id,
         path: rev.path,
-        bytesRestored: Buffer.byteLength(previousContent, "utf8"),
+        bytesRestored: previousBuffer.length,
       };
     },
   }),
@@ -497,17 +602,28 @@ export const fileTools = [
         .boolean()
         .optional()
         .describe("Allow deleting directories recursively (default false)"),
+      skip_backup: z
+        .boolean()
+        .optional()
+        .describe(
+          "Explicitly allow deleting an existing file without a backup snapshot if it exceeds 512 KiB or cannot be snapshotted (default false)",
+        ),
     },
     exampleArgs: {
       server_id: "srv_local",
       path: "/tmp/old-cache.log",
       recursive: false,
     },
-    auditMeta: ({ server_id, path, recursive }) => ({
+    auditMeta: ({ server_id, path, recursive, skip_backup }) => ({
       serverId: server_id,
-      args: { server_id, path, recursive: Boolean(recursive) },
+      args: {
+        server_id,
+        path,
+        recursive: Boolean(recursive),
+        skip_backup: Boolean(skip_backup),
+      },
     }),
-    handler: async ({ server_id, path, recursive }, ctx) => {
+    handler: async ({ server_id, path, recursive, skip_backup }, ctx) => {
       const { record, executor } = ServersService.getExecutor(server_id);
       const resolvedDeletePath = await PolicyService.assertRealPathAllowed(
         record,
@@ -517,29 +633,29 @@ export const fileTools = [
       );
 
       let revisionId: string | null = null;
-      if (!recursive) {
-        try {
-          const resolvedTargetPath = await PolicyService.assertRealPathAllowed(
-            record,
-            executor,
-            path,
-            { followFinalSymlink: true },
-          );
-          if (resolvedTargetPath === resolvedDeletePath) {
-            const previousContent =
-              await executor.readFile(resolvedDeletePath);
-            revisionId = RevisionsService.createSnapshot({
-              serverId: server_id,
-              path: resolvedDeletePath,
-              previousContent,
-              operation: "delete_file",
-              userId: ctx.token.userId,
-              userName: ctx.token.userName,
-            });
-          }
-        } catch {
-          // ignore if symlink outside policy, binary, unreadable, or directory
-        }
+      let isSymlink = false;
+      try {
+        const targetPath = await executor.resolveRealPath(path, {
+          followFinalSymlink: true,
+        });
+        isSymlink = targetPath !== resolvedDeletePath;
+      } catch {
+        // Treat unresolvable symlink loops as symlinks so delete can unlink safely
+        isSymlink = true;
+      }
+
+      if (!isSymlink) {
+        revisionId = await capturePreMutationSnapshot({
+          serverId: server_id,
+          resolvedPath: resolvedDeletePath,
+          executor,
+          operation: "delete_file",
+          userId: ctx.token.userId,
+          userName: ctx.token.userName,
+          skipBackup: Boolean(skip_backup),
+          allowMissing: false,
+          allowDirectory: true,
+        });
       }
 
       await executor.deleteFile(resolvedDeletePath, { recursive });

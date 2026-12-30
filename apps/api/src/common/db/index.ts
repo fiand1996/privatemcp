@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -24,6 +24,24 @@ sqlite.pragma("journal_mode = WAL");
 sqlite.pragma("synchronous = NORMAL");
 sqlite.pragma("foreign_keys = ON");
 sqlite.pragma("wal_autocheckpoint = 200");
+
+function hardenDatabaseFilePermissions(): void {
+  if (resolvedDatabasePath === ":memory:") return;
+  for (const filePath of [
+    resolvedDatabasePath,
+    `${resolvedDatabasePath}-wal`,
+    `${resolvedDatabasePath}-shm`,
+  ]) {
+    if (!existsSync(filePath)) continue;
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // Best-effort on filesystems that support POSIX permissions
+    }
+  }
+}
+
+hardenDatabaseFilePermissions();
 
 export const db = drizzle(sqlite, { schema });
 
@@ -51,6 +69,7 @@ export function runMigrations(): void {
   try {
     log.info({ migrationsFolder }, "Auto-applying migrations...");
     migrate(db, { migrationsFolder });
+    hardenDatabaseFilePermissions();
     log.info("Database migrations applied successfully");
   } catch (err: unknown) {
     log.error({ err }, "Database migration error");

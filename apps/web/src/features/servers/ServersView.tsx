@@ -590,7 +590,7 @@ export function ServersView() {
       <Modal
         isOpen={Boolean(policyServer)}
         title={`Path & Command Rules — ${policyServer?.name ?? ""}`}
-        description="Restrict which paths and shell commands MCP clients can access on this server."
+        description="Operational guardrails for structured file tools, working directories, and common destructive commands. These rules are not an OS shell sandbox; path rules do not restrict shell expressions inside exec_command or exec_async."
         maxWidth="2xl"
         onClose={() => setPolicyServer(null)}
       >
@@ -611,8 +611,9 @@ export function ServersView() {
                 Enable Path &amp; Command Rules
               </div>
               <div className="mt-0.5 text-[11px] text-content-muted">
-                Blocks destructive commands (rm -rf /, mkfs, raw disk dd) and
-                enforces your path and command rules below.
+                Blocks common destructive command patterns and enforces your
+                path rules (file tools and cwd) and custom command patterns
+                below. Use dedicated OS user permissions for hard isolation.
               </div>
             </div>
             <input

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 
 const { runMigrations } = await import("../src/common/db/index.js");

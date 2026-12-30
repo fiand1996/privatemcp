@@ -219,6 +219,86 @@ export async function resolveSftpCanonicalPath(
 }
 
 /**
+ * Pure-SFTP raw-byte file read helper with upfront size validation and streaming cap.
+ */
+export function readSftpFileBuffer(
+  sftp: Pick<SFTPWrapper, "stat" | "createReadStream">,
+  filePath: string,
+  maxBytes = 25 * 1024 * 1024,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    sftp.stat(filePath, (statErr, stats) => {
+      if (statErr) {
+        const sftpCode = (statErr as { code?: number | string }).code;
+        if (
+          sftpCode === 2 ||
+          sftpCode === "ENOENT" ||
+          /no such file/i.test(statErr.message)
+        ) {
+          const notFound = new Error(
+            `ENOENT: no such file '${filePath}'`,
+          ) as NodeJS.ErrnoException;
+          notFound.code = "ENOENT";
+          reject(notFound);
+          return;
+        }
+        reject(statErr);
+        return;
+      }
+
+      if (stats.isDirectory()) {
+        const dirErr = new Error(
+          `Path '${filePath}' is a directory`,
+        ) as NodeJS.ErrnoException;
+        dirErr.code = "EISDIR";
+        reject(dirErr);
+        return;
+      }
+
+      if (stats.size > maxBytes) {
+        const sizeErr = new Error(
+          `File '${filePath}' (${stats.size} bytes) exceeds maximum limit (${maxBytes} bytes).`,
+        ) as NodeJS.ErrnoException;
+        sizeErr.code = "FILE_TOO_LARGE";
+        reject(sizeErr);
+        return;
+      }
+
+      const stream = sftp.createReadStream(filePath);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+
+      stream.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          settled = true;
+          stream.destroy();
+          const sizeErr = new Error(
+            `File '${filePath}' exceeds maximum limit (${maxBytes} bytes).`,
+          ) as NodeJS.ErrnoException;
+          sizeErr.code = "FILE_TOO_LARGE";
+          reject(sizeErr);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on("error", (streamErr: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(streamErr);
+      });
+      stream.on("close", () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      });
+    });
+  });
+}
+
+/**
  * Pure-SFTP recursive mkdir helper (equivalent to `mkdir -p`) without shell execution.
  */
 export async function ensureSftpDir(
@@ -580,45 +660,17 @@ export class SshServerDriver implements ServerExecutor {
     maxBytes = 25 * 1024 * 1024,
   ): Promise<Buffer> {
     const client = await this.connect();
-    return new Promise((resolve, reject) => {
-      client.sftp((err, sftp) => {
-        if (err) {
-          client.end();
-          reject(err);
-          return;
-        }
-        const stream = sftp.createReadStream(filePath);
-        const chunks: Buffer[] = [];
-        let total = 0;
-        let failed = false;
-
-        stream.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > maxBytes) {
-            failed = true;
-            stream.destroy();
-            client.end();
-            reject(
-              new Error(
-                `File '${filePath}' exceeds maximum transfer limit (${maxBytes} bytes).`,
-              ),
-            );
-            return;
-          }
-          chunks.push(chunk);
-        });
-        stream.on("error", (streamErr: Error) => {
-          if (failed) return;
-          client.end();
-          reject(streamErr);
-        });
-        stream.on("close", () => {
-          if (failed) return;
-          client.end();
-          resolve(Buffer.concat(chunks));
+    try {
+      const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
+        client.sftp((err, wrapper) => {
+          if (err) reject(err);
+          else resolve(wrapper);
         });
       });
-    });
+      return await readSftpFileBuffer(sftp, filePath, maxBytes);
+    } finally {
+      client.end();
+    }
   }
 
   async writeFile(filePath: string, content: string): Promise<void> {

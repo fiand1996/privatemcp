@@ -11,7 +11,7 @@ Run built-in MCP modules (`server-ops`) and proxy external MCP servers (`Streama
 ## Features
 
 - **MCP Providers (Built-in & Upstream)**
-  - **Built-in `server-ops` Module (19 tools + 3 prompts)**: Manage local and SSH Linux hosts with range/tail file reading, search-and-replace editing, file search/glob, automatic pre-edit backup and rollback, cross-server SFTP transfer, sync/async shell jobs, `systemd`, Docker & Docker Compose, and per-server path/command rules.
+  - **Built-in `server-ops` Module (19 tools + 3 prompts)**: Manage SSH Linux hosts (and optional local host when `ENABLE_LOCAL_SERVER=true`) with range/tail file reading, search-and-replace editing, file search/glob, automatic raw-byte pre-edit backup and rollback, cross-server SFTP transfer, sync/async shell jobs, `systemd`, Docker & Docker Compose, and per-server path/command guardrails.
   - **Remote Upstream MCP Servers**: Proxy external `Streamable HTTP` and `SSE` MCP servers with AES-256-GCM encrypted credentials (`Bearer`, `API Key Header`, `Custom Headers`) and SSRF protection (private/LAN networks require explicit admin opt-in).
   - **Local `stdio` MCP Servers**: Expose CLI-based MCP servers (`npx`, `node`, `uvx`) over HTTP/OAuth with lazy process pooling, idle cleanup, server secret stripping, and `stderr` logs.
   - **Per-Tool Policies**: Automatic `<slug>__<tool>` prefixing on name collisions plus per-tool enable/disable, required scope, and read-only overrides.
@@ -70,6 +70,8 @@ volumes:
 
 > **Deployment Notes:**
 > - Always set `DATABASE_URL=/app/data/app.db` (absolute path inside the mounted volume) because the container starts in `/app/apps/api`.
+> - `ENABLE_LOCAL_SERVER` defaults to `false`. To manage the host machine, prefer registering an SSH server targeting a dedicated unprivileged OS user; if opting in to `ENABLE_LOCAL_SERVER=true`, you can optionally set `LOCAL_EXEC_UID` and `LOCAL_EXEC_GID` so local shell subprocesses run as a separate OS user.
+> - Per-server `allowedPaths`, `blockedPaths`, and `blockedCommands` rules are accident-prevention guardrails, not an OS-level shell sandbox. Path rules apply to structured file tools and `cwd`, not arbitrary shell expressions inside `exec_command` or `exec_async`.
 > - The Docker image stores `npm_config_cache=/app/data/.npm` inside `/app/data` so `npx`-based `stdio` providers cache packages across container restarts.
 > - **Kubernetes / Health & Metrics**: Point liveness and readiness probes to `GET /api/v1/health/ready` on port `3400` (returns `{ status: "ok", version, timestamp }`). For external status widgets or monitoring, set `METRICS_API_KEY` and query `GET /api/v1/metrics/summary` via `X-API-Key` or `Authorization: Bearer` (returns aggregate counts only; separate from `/mcp*` and admin routes). Because PrivateMCP uses SQLite WAL, deploy with `replicas: 1` and `strategy.type: Recreate`; `SIGINT`/`SIGTERM` shutdown flushes WAL (`wal_checkpoint(TRUNCATE)`) before exiting.
 

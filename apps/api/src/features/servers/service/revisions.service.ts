@@ -10,20 +10,33 @@ import {
 } from "../../../common/crypto/index.js";
 import { NotFoundError } from "../../../common/errors/index.js";
 
-const MAX_SNAPSHOT_BYTES = 512 * 1024;
+export const MAX_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_STORED_REVISIONS = 500;
 export const ENCRYPTED_REVISION_PREFIX = "pmcp:enc:v1:";
+export const ENCRYPTED_BINARY_REVISION_PREFIX = "pmcp:enc:v1:b64:";
 
-function encryptRevisionContent(plaintext: string): string {
-  return `${ENCRYPTED_REVISION_PREFIX}${encryptSecret(plaintext)}`;
+function encryptRevisionContent(content: Buffer | string): string {
+  if (Buffer.isBuffer(content)) {
+    return `${ENCRYPTED_BINARY_REVISION_PREFIX}${encryptSecret(content.toString("base64"))}`;
+  }
+  return `${ENCRYPTED_REVISION_PREFIX}${encryptSecret(content)}`;
 }
 
-function decryptRevisionContent(stored: string): string {
+function decryptRevisionBuffer(stored: string): Buffer {
+  if (stored.startsWith(ENCRYPTED_BINARY_REVISION_PREFIX)) {
+    const b64 = decryptSecret(
+      stored.slice(ENCRYPTED_BINARY_REVISION_PREFIX.length),
+    );
+    return Buffer.from(b64, "base64");
+  }
   if (stored.startsWith(ENCRYPTED_REVISION_PREFIX)) {
-    return decryptSecret(stored.slice(ENCRYPTED_REVISION_PREFIX.length));
+    return Buffer.from(
+      decryptSecret(stored.slice(ENCRYPTED_REVISION_PREFIX.length)),
+      "utf8",
+    );
   }
   // Backward-compatible fallback for legacy plaintext rows
-  return stored;
+  return Buffer.from(stored, "utf8");
 }
 
 function toRecord(row: typeof fileRevisions.$inferSelect): FileRevisionRecord {
@@ -52,12 +65,14 @@ export class RevisionsService {
   static createSnapshot(params: {
     serverId: string;
     path: string;
-    previousContent: string;
+    previousContent: Buffer | string;
     operation: string;
     userId?: string | null;
     userName?: string | null;
   }): string | null {
-    const bytes = Buffer.byteLength(params.previousContent, "utf8");
+    const bytes = Buffer.isBuffer(params.previousContent)
+      ? params.previousContent.length
+      : Buffer.byteLength(params.previousContent, "utf8");
     if (bytes > MAX_SNAPSHOT_BYTES) {
       return null;
     }
@@ -139,6 +154,7 @@ export class RevisionsService {
 
   static getById(revisionId: string): {
     record: FileRevisionRecord;
+    previousBuffer: Buffer;
     previousContent: string;
   } {
     const row = db
@@ -151,9 +167,11 @@ export class RevisionsService {
       throw new NotFoundError(`File revision '${revisionId}' not found`);
     }
 
+    const previousBuffer = decryptRevisionBuffer(row.previousContent);
     return {
       record: toRecord(row),
-      previousContent: decryptRevisionContent(row.previousContent),
+      previousBuffer,
+      previousContent: previousBuffer.toString("utf8"),
     };
   }
 }

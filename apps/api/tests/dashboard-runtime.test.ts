@@ -19,6 +19,7 @@ import {
 } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.ENABLE_STDIO_PROVIDERS = "true";
 process.env.UPSTREAM_HTTP_IDLE_TIMEOUT_MS = "180000";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";

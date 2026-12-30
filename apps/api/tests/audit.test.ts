@@ -4,6 +4,7 @@ import http from "node:http";
 import { AuditCategory, AuditStatus } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.JWT_SECRET = "test-audit-jwt-secret-12345678901234567890";
 process.env.ENCRYPTION_KEY = "test-audit-enc-key-12345678901234567890";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
