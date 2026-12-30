@@ -12,9 +12,9 @@ Run built-in MCP modules (`server-ops`) and proxy external MCP servers (`Streama
 
 - **MCP Providers (Built-in & Upstream)**
   - **Built-in `server-ops` Module (19 tools + 3 prompts)**: Manage SSH Linux hosts (and optional local host when `ENABLE_LOCAL_SERVER=true`) with range/tail file reading, search-and-replace editing, file search/glob, automatic raw-byte pre-edit backup and rollback, cross-server SFTP transfer, sync/async shell jobs, `systemd`, Docker & Docker Compose, and per-server path/command guardrails.
-  - **Remote Upstream MCP Servers**: Proxy external `Streamable HTTP` and `SSE` MCP servers with AES-256-GCM encrypted credentials (`Bearer`, `API Key Header`, `Custom Headers`) and SSRF protection (private/LAN networks require explicit admin opt-in).
+  - **Remote Upstream MCP Servers**: Proxy external `Streamable HTTP` and `SSE` MCP servers with AES-256-GCM encrypted credentials (`Bearer`, `API Key Header`, `Custom Headers`, and OAuth 2.1 client authentication via `oauth2_auth_code` & `oauth2_client_credentials` with RFC 9728/8414 metadata discovery, optional DCR, PKCE `S256`, and automatic token refresh), HTTP/SSE connection & session pooling (`UPSTREAM_HTTP_IDLE_TIMEOUT_MS`), and DNS-pinned SSRF protection (private/LAN networks require explicit admin opt-in).
   - **Local `stdio` MCP Servers**: Expose CLI-based MCP servers (`npx`, `node`, `uvx`) over HTTP/OAuth with lazy process pooling, idle cleanup, server secret stripping, and `stderr` logs.
-  - **Per-Tool Policies**: Automatic `<slug>__<tool>` prefixing on name collisions plus per-tool enable/disable, required scope, and read-only overrides.
+  - **MCP Fidelity & Per-Tool Policies**: Automatic `<slug>__<tool>` prefixing on name collisions, JSON Schema fidelity, built-in tool annotations, `structuredContent` forwarding, per-tool enable/disable, required scope, and read-only overrides, plus upstream tool drift detection and opt-in approval (`autoEnableNewTools`).
 - **Custom Endpoints (`/mcp/:slug`) & Custom Domains**
   - Built-in defaults: `/mcp` (Full Access) and `/mcp-readonly` (Read-Only).
   - **Automatic Provider Endpoints**: Every active provider is reachable at `/mcp/<provider-slug>` (for example `/mcp/server-ops` or `/mcp/memory`).
@@ -29,7 +29,8 @@ Run built-in MCP modules (`server-ops`) and proxy external MCP servers (`Streama
   - Records client IP (`CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For`), User-Agent, and `X-Request-Id`, with automatic secret redaction, search, time-range/endpoint/provider filters, pagination, JSON/CSV export, and log retention (`AUDIT_RETENTION_DAYS`).
   - Per-credential and per-endpoint MCP rate limiting (`MCP_RATE_LIMIT_PER_MIN`).
 - **Web Dashboard**
-  - Dark, Light, and System themes, 9 accent presets plus custom color picker, Comfortable and Compact spacing, toast notifications, confirm dialogs, live updates over SSE, and pages for Dashboard, Providers, Endpoints, Tools, Access, and Audit Logs.
+  - Dark, Light, and System themes, 9 accent presets plus custom color picker, Comfortable and Compact spacing, toast notifications, confirm dialogs, live updates over SSE, and pages for Dashboard, Providers, Endpoints, Tools (with an interactive Tool Playground), Access, and Audit Logs.
+  - Dashboard operational cards include **Needs Attention** (actionable alerts for drifted/pending tools, expired or errored upstream OAuth, offline hosts, and expiring API keys), **Activity & Latency** (24h/7d invocation charts, Avg/P95 latency, Top Tools, Top Clients, and Provider Latency), and **Live Runtime** (active HTTP/SSE & `stdio` pools with session reset plus `exec_async` job output and cancellation).
 
 ## Quick Start (Docker Compose)
 
@@ -50,7 +51,12 @@ services:
       - JWT_SECRET=<random-32+-char-secret>
       - ENCRYPTION_KEY=<distinct-random-32+-char-secret>
       - ENABLE_LOCAL_SERVER=false
+      # Optional: run local shell subprocesses as a separate OS user/group when ENABLE_LOCAL_SERVER=true
+      # - LOCAL_EXEC_UID=1000
+      # - LOCAL_EXEC_GID=1000
       - ENABLE_STDIO_PROVIDERS=false # set true to allow local stdio CLI MCPs
+      - STDIO_IDLE_TIMEOUT_MS=300000
+      - UPSTREAM_HTTP_IDLE_TIMEOUT_MS=300000
       - MCP_RATE_LIMIT_PER_MIN=120
       - AUDIT_RETENTION_DAYS=90
       # Optional: read-only API key for GET /api/v1/metrics/summary

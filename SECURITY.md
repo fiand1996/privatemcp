@@ -34,3 +34,5 @@ When self-hosting PrivateMCP in production:
 - Treat per-server path and command rules (`allowedPaths`, `blockedPaths`, `blockedCommands`, and built-in destructive command patterns) as accident-prevention guardrails, not an OS-level security boundary or shell sandbox. Path rules apply to structured file tools and the command working directory (`cwd`), not arbitrary shell expressions inside `exec_command` or `exec_async`. Enforce real host isolation using dedicated OS accounts, SSH key/user permissions, read-only endpoints, and per-endpoint tool allowlists.
 - If you enable optional OIDC SSO with a shared identity provider, configure `OIDC_ALLOWED_EMAILS` or `OIDC_ALLOWED_DOMAINS`.
 - Keep `allowPrivateNetwork` disabled for public upstream MCP servers.
+- For untrusted or frequently changing upstream MCP servers, set `autoEnableNewTools=false` so newly discovered or modified (drifted) tool definitions stay paused until reviewed and approved.
+- Pre-mutation `file_revisions` snapshots are encrypted at rest with AES-256-GCM (raw-byte format), and SQLite database files (`app.db`, `-wal`, `-shm`) are restricted to `0600` permissions on POSIX filesystems.

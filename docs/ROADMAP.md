@@ -52,10 +52,10 @@ behind **OAuth 2.1 + Local/OIDC login** (for web and remote MCP clients) and **s
 ### Sidebar Navigation
 | Menu | Route | Purpose |
 |---|---|---|
-| **Dashboard** | `/dashboard` | System overview: endpoints, providers, active credentials, audit summary |
+| **Dashboard** | `/dashboard` | System overview cards, **Needs Attention** alerts, **Activity & Latency** charts (24h/7d, Avg/P95, Top Tools/Clients & Provider Latency), **Live Runtime** (upstream pools & `exec_async` jobs), and recent activity |
 | **Providers** | `/providers` | Built-in modules (`server-ops` → `/providers/server-ops` Managed Hosts) and external upstream MCP servers |
 | **Endpoints** | `/endpoints` | Defaults `/mcp`, `/mcp-readonly`, auto `/mcp/<provider>`, and custom `/mcp/:slug` endpoints |
-| **Tools** | `/tools` | Searchable tool list across all providers with module and scope filters |
+| **Tools** | `/tools` | Searchable tool list across all providers with module/scope filters and interactive Tool Playground |
 | **Access** | `/access` | Credentials view with **API Keys** (`?tab=api-keys`) and **OAuth** (`?tab=oauth`) tabs |
 | **Audit Logs** | `/audit` | Live log of tool calls, auth events, and admin changes across built-in and upstream providers |
 
@@ -93,7 +93,7 @@ behind **OAuth 2.1 + Local/OIDC login** (for web and remote MCP clients) and **s
 Proxy external MCP servers behind PrivateMCP OAuth, API keys, and audit logging.
 
 #### 3A. Contracts & Database Schema
-- [x] Add `packages/contracts/src/providers.ts` & enums (`UpstreamTransport`: `streamable_http` | `sse` | `stdio`; `UpstreamAuthType`: `none` | `bearer` | `api_key_header` | `custom_headers`; `ProviderStatus`: `online` | `offline` | `error` | `unknown`).
+- [x] Add `packages/contracts/src/providers.ts` & enums (`UpstreamTransport`: `streamable_http` | `sse` | `stdio`; `UpstreamAuthType`: `none` | `bearer` | `api_key_header` | `custom_headers` | `oauth2_client_credentials` | `oauth2_auth_code`; `ProviderStatus`: `online` | `offline` | `error` | `unknown`).
 - [x] Add `mcp_providers` table in `apps/api/src/features/providers/schema/providers.schema.ts` + migration `0005_add_mcp_providers.sql`:
   - Identity: `id`, `slug` (unique, used for tool prefixing), `name`, `description`, `kind`, `enabled`.
   - Remote HTTP/SSE config: `url`, `transport`, `authType`, `encryptedAuthJson`, `allowPrivateNetwork`, `timeoutMs`.
@@ -103,17 +103,17 @@ Proxy external MCP servers behind PrivateMCP OAuth, API keys, and audit logging.
 - [x] Add `SseEventType.PROVIDER_UPDATED`.
 
 #### 3B. Upstream Remote MCP Driver (`Streamable HTTP` & `SSE`)
-- [x] Implement `UpstreamHttpDriver` using `@modelcontextprotocol/sdk/client` (`Client`, `StreamableHTTPClientTransport`, `SSEClientTransport`).
-- [x] Decrypt upstream auth credentials on demand and inject headers (`Authorization: Bearer ...`, custom API key header, or custom headers).
-- [x] SSRF protection: block private/loopback/link-local IPs by default unless `allowPrivateNetwork: true` is set by an `ADMIN` (for Docker/LAN services).
-- [x] Implement `discoverTools()` (sync tool definitions & `ToolAnnotations` such as `readOnlyHint` / `destructiveHint` into `cachedToolsJson`) and `callTool(name, args)`.
+- [x] Implement `UpstreamHttpDriver` and `upstreamHttpPool` using `@modelcontextprotocol/sdk/client` (`Client`, `StreamableHTTPClientTransport`, `SSEClientTransport`) with connection/session pooling (`UPSTREAM_HTTP_IDLE_TIMEOUT_MS`).
+- [x] Decrypt upstream auth credentials on demand and inject headers (`Authorization: Bearer ...`, custom API key header, custom headers, or OAuth 2.1 access tokens).
+- [x] DNS-pinned SSRF protection (`ssrfSafeFetch`): block private/loopback/link-local IPs by default unless `allowPrivateNetwork: true` is set by an `ADMIN` (for Docker/LAN services).
+- [x] Implement `discoverTools()` (sync tool definitions & `ToolAnnotations` such as `readOnlyHint` / `destructiveHint` into `cachedToolsJson`) and `callTool(name, args)` with `structuredContent` forwarding.
 
 #### 3C. Pooled Local `stdio` Process Manager
 - [x] Gate behind `CONFIG.ENABLE_STDIO_PROVIDERS` (default `!IS_PROD`, opt-in in production) and `ADMIN`-only RBAC on create/update/delete.
 - [x] Implement `StdioProviderPool` using `StdioClientTransport`:
   - Lazy-spawn on first sync or tool call and reuse running processes across requests.
   - Configurable idle timeout (default 5 min) to stop inactive child processes.
-  - Strip server secrets (`JWT_SECRET`, `ENCRYPTION_KEY`, `OIDC_CLIENT_SECRET`, `DATABASE_URL`, `METRICS_API_KEY`) before spawning; merge decrypted per-provider env vars.
+  - Strip server secrets (`JWT_SECRET`, `ENCRYPTION_KEY`, `OIDC_CLIENT_SECRET`, `DATABASE_URL`, `METRICS_API_KEY`, `ADMIN_PASSWORD`) before spawning; merge decrypted per-provider env vars.
   - Capture rolling `stderr` buffer for troubleshooting in UI and terminate child processes on `SIGINT`/`SIGTERM`.
 
 #### 3D. `UpstreamMcpProvider` Adapter & Per-Tool Policies
@@ -172,6 +172,25 @@ Expose only selected tools per client by path (`/mcp/:slug`) or custom hostname.
 - [x] **Refreshable OAuth Token Revocation**: surfaces `refreshExpiresAt` on `OAuthTokenRecord` so sessions with expired access tokens but active refresh tokens remain marked `Refreshable` and revocable in `ClientsView.tsx`.
 - [x] **Theme & UI Customization**: Dark default, Light, and System themes, 9 accent presets + custom color picker, Comfortable/Compact spacing (`AppearanceContext`, `AppearanceModal`, `ToastContext`, `AppLayout`, `Sidebar`, `ConfirmDialog`, `Pagination`, `SearchInput`, `Section`, `Skeleton`) + favicons and web manifest.
 - [x] **CI/CD & Production Setup**: `.github/workflows/ci-app.yml` (token check, `pnpm lint`, `pnpm build`, API tests), `.github/workflows/publish-app.yml` (multi-arch GHCR Docker publish + GitHub Releases), ESLint configs across workspaces, `GET /api/v1/health/ready`, and SQLite WAL auto/periodic/graceful-shutdown (`wal_checkpoint(TRUNCATE)`) handling.
+
+---
+
+### Phase 4.6 — Upstream OAuth 2.1, Tool Governance, Dashboard Analytics, Live Runtime & Hardening (Completed, `v0.2.0`–`v0.3.1`)
+
+- [x] **MCP Schema Fidelity, Tool Annotations & `structuredContent` Forwarding**: Preserve nested JSON Schema types/constraints (`json-schema-zod.ts`), expose explicit MCP `ToolAnnotations` on built-in tools, and forward `structuredContent` across HTTP/SSE and `stdio` upstreams.
+- [x] **Upstream HTTP/SSE Connection & Session Pooling**: Reuse upstream HTTP/SSE sessions via `upstreamHttpPool` with configurable idle eviction (`UPSTREAM_HTTP_IDLE_TIMEOUT_MS`), manual reset (`POST /api/v1/providers/:id/pool/evict`), and clean shutdown teardown.
+- [x] **Upstream Tool Drift Detection & Opt-In Approval** (`0011_add_provider_auto_enable_new_tools.sql`): Detect changes to upstream tool titles, descriptions, input schemas, and annotations on sync; support `autoEnableNewTools: false` to keep new or drifted tools paused until reviewed and approved (`POST /api/v1/providers/:id/tools/approve`).
+- [x] **Upstream OAuth 2.1 Client Authentication** (`0012_add_upstream_oauth.sql`): Support `oauth2_auth_code` and `oauth2_client_credentials` via `UpstreamOAuthService` (`upstream_oauth_states` table, RFC 9728/8414 discovery, optional RFC 7591 DCR, PKCE `S256`, single-use state binding, SSRF-guarded fetches, single-flight auto-refresh, 1x `401` force-refresh + pool eviction retry, and `/api/v1/providers/:id/oauth/authorize`, `/api/v1/providers/oauth/callback`, `/api/v1/providers/:id/oauth/disconnect`).
+- [x] **Interactive Tool Playground**: Added `POST /api/v1/tools/test` (`ToolsPlaygroundService` using `InMemoryTransport` through the real scope, policy, and audit pipeline) and `ToolPlaygroundModal.tsx` in `/tools`.
+- [x] **Dashboard Operational Cards**:
+  - **Needs Attention** (`GET /api/v1/dashboard/summary` `attention`): actionable alerts for drifted/pending tools, upstream OAuth issues, offline servers, and expiring API keys.
+  - **Activity & Latency** (`GET /api/v1/dashboard/analytics?range=24h|7d`, `TrafficAnalyticsCard.tsx`): bucketed traffic chart, Avg/P95 latency, Top Tools, Top Clients, and Provider Latency breakdown.
+  - **Live Runtime** (`GET /api/v1/dashboard/runtime`, `/api/v1/jobs/*`, `LiveRuntimeCard.tsx`): active HTTP/SSE sessions & `stdio` child processes with session reset, plus running/recent `exec_async` job output inspection and cancellation.
+- [x] **Security, Snapshot & Runtime Hardening (`v0.3.1`)**:
+  - DNS-pinned `ssrfSafeFetch` (`closeSsrfDispatcher()` on shutdown), canonical symlink resolution on local and SFTP drivers, and stricter audit secret redaction.
+  - Single-file `search_files` fix (`grep -rnH`), RBAC-scoped SSE delivery (`sendToUserAndAdmins` / `sendToUsersAndAdmins` for `JOB_UPDATED`, `API_KEY_UPDATED`, `TOKEN_REVOKED`), `stdio` pool concurrency fix, and clean OAuth/server cascade cleanup.
+  - Raw-byte AES-256-GCM encrypted `file_revisions` (`pmcp:enc:v1:b64:...`) up to 512 KiB with fail-closed abort unless `skip_backup: true` and lossless binary rollback on both local and SSH drivers.
+  - Expanded destructive command guardrails and boundary documentation; `ENABLE_LOCAL_SERVER=false` default enforced in `ServersService`, optional `LOCAL_EXEC_UID`/`LOCAL_EXEC_GID` subprocess isolation, `ADMIN_PASSWORD` env stripping, and `0600` SQLite file permissions.
 
 ---
 
