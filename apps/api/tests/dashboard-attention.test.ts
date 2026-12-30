@@ -19,6 +19,7 @@ import {
 } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 process.env.JWT_SECRET = "test-dashboard-attention-jwt-secret-1234567890123456";
 process.env.ENCRYPTION_KEY = "test-dashboard-attention-enc-key-1234567890123456";

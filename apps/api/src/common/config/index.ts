@@ -68,6 +68,16 @@ function parseIntEnv(value: string | undefined, defaultValue: number): number {
   return Number.isFinite(parsed) ? parsed : defaultValue;
 }
 
+function parseOptionalNonNegativeIntEnv(
+  value: string | undefined,
+): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 function parseCsvEnv(value: string | undefined): string[] {
   if (!value) return [];
   return value
@@ -111,7 +121,9 @@ export const CONFIG = {
   API_PREFIX: "/api/v1",
   CORS_ORIGINS: parseCsvEnv(process.env.CORS_ORIGIN),
   ENABLE_SWAGGER: parseBool(process.env.ENABLE_SWAGGER, !IS_PROD),
-  ENABLE_LOCAL_SERVER: parseBool(process.env.ENABLE_LOCAL_SERVER, !IS_PROD),
+  ENABLE_LOCAL_SERVER: parseBool(process.env.ENABLE_LOCAL_SERVER, false),
+  LOCAL_EXEC_UID: parseOptionalNonNegativeIntEnv(process.env.LOCAL_EXEC_UID),
+  LOCAL_EXEC_GID: parseOptionalNonNegativeIntEnv(process.env.LOCAL_EXEC_GID),
   ENABLE_STDIO_PROVIDERS: parseBool(
     process.env.ENABLE_STDIO_PROVIDERS,
     !IS_PROD,

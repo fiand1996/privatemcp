@@ -5,6 +5,7 @@ import http from "node:http";
 import { JobStatus } from "@repo/contracts";
 
 process.env.DATABASE_URL = ":memory:";
+process.env.ENABLE_LOCAL_SERVER = "true";
 process.env.PUBLIC_URL = "http://127.0.0.1:0";
 process.env.APP_VERSION = "1.2.3-test";
 

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +29,7 @@ const STRIPPED_ENV_KEYS = new Set([
   "OIDC_CLIENT_SECRET",
   "DATABASE_URL",
   "METRICS_API_KEY",
+  "ADMIN_PASSWORD",
 ]);
 
 const DEFAULT_IGNORED_DIRS = new Set([".git", "node_modules"]);
@@ -123,6 +124,40 @@ function getSanitizedChildEnv(): NodeJS.ProcessEnv {
   return sanitized;
 }
 
+export function buildLocalSpawnOptions(
+  cwd?: string,
+  identity?: { uid?: number; gid?: number },
+): {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  uid?: number;
+  gid?: number;
+} {
+  const uid = identity !== undefined ? identity.uid : CONFIG.LOCAL_EXEC_UID;
+  const gid = identity !== undefined ? identity.gid : CONFIG.LOCAL_EXEC_GID;
+  const home = os.homedir();
+  const defaultCwd =
+    uid !== undefined
+      ? os.tmpdir()
+      : home && existsSync(home)
+        ? home
+        : os.tmpdir();
+
+  const opts: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    uid?: number;
+    gid?: number;
+  } = {
+    cwd: cwd || defaultCwd,
+    env: getSanitizedChildEnv(),
+  };
+
+  if (uid !== undefined) opts.uid = uid;
+  if (gid !== undefined) opts.gid = gid;
+  return opts;
+}
+
 function globToRegExp(glob: string): RegExp {
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -139,7 +174,7 @@ function spawnArgs(
   const maxBytes = CONFIG.MCP.MAX_OUTPUT_BYTES;
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
-      env: getSanitizedChildEnv(),
+      ...buildLocalSpawnOptions(),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -224,10 +259,11 @@ export class LocalServerDriver implements ServerExecutor {
     const maxBytes = CONFIG.MCP.MAX_OUTPUT_BYTES;
 
     return new Promise((resolve, reject) => {
-      const child = spawn("/bin/bash", ["-lc", command], {
-        cwd: options?.cwd || process.cwd(),
-        env: getSanitizedChildEnv(),
-      });
+      const child = spawn(
+        "/bin/bash",
+        ["-lc", command],
+        buildLocalSpawnOptions(options?.cwd),
+      );
 
       let stdout = "";
       let stderr = "";
@@ -266,10 +302,11 @@ export class LocalServerDriver implements ServerExecutor {
     options: { cwd?: string; timeoutMs?: number },
     callbacks: BackgroundExecCallbacks,
   ): BackgroundExecHandle {
-    const child = spawn("/bin/bash", ["-lc", command], {
-      cwd: options.cwd || process.cwd(),
-      env: getSanitizedChildEnv(),
-    });
+    const child = spawn(
+      "/bin/bash",
+      ["-lc", command],
+      buildLocalSpawnOptions(options.cwd),
+    );
 
     let finished = false;
     let killEscalation: NodeJS.Timeout | null = null;
@@ -395,12 +432,29 @@ export class LocalServerDriver implements ServerExecutor {
     maxBytes = 25 * 1024 * 1024,
   ): Promise<Buffer> {
     const stat = await fs.stat(filePath);
-    if (stat.size > maxBytes) {
-      throw new Error(
-        `File '${filePath}' (${stat.size} bytes) exceeds maximum transfer limit (${maxBytes} bytes).`,
-      );
+    if (stat.isDirectory()) {
+      const err = new Error(
+        `Path '${filePath}' is a directory`,
+      ) as NodeJS.ErrnoException;
+      err.code = "EISDIR";
+      throw err;
     }
-    return fs.readFile(filePath);
+    if (stat.size > maxBytes) {
+      const err = new Error(
+        `File '${filePath}' (${stat.size} bytes) exceeds maximum limit (${maxBytes} bytes).`,
+      ) as NodeJS.ErrnoException;
+      err.code = "FILE_TOO_LARGE";
+      throw err;
+    }
+    const buf = await fs.readFile(filePath);
+    if (buf.length > maxBytes) {
+      const err = new Error(
+        `File '${filePath}' (${buf.length} bytes) exceeds maximum limit (${maxBytes} bytes).`,
+      ) as NodeJS.ErrnoException;
+      err.code = "FILE_TOO_LARGE";
+      throw err;
+    }
+    return buf;
   }
 
   async writeFile(filePath: string, content: string): Promise<void> {

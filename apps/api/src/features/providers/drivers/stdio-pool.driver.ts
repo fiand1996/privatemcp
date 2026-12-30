@@ -19,6 +19,7 @@ const BLOCKED_ENV_KEYS = new Set([
   "OIDC_CLIENT_SECRET",
   "DATABASE_URL",
   "METRICS_API_KEY",
+  "ADMIN_PASSWORD",
 ]);
 
 export interface StdioConnectionConfig {
