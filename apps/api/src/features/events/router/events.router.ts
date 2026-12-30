@@ -5,5 +5,5 @@ import { sseManager } from "../../../common/sse/sse-manager.js";
 export const eventsRouter = Router();
 
 eventsRouter.get("/stream", requireDashboardAuth, (req, res) => {
-  sseManager.addClient(req.dashboardUser!.id, res);
+  sseManager.addClient(req.dashboardUser!.id, req.dashboardUser!.role, res);
 });

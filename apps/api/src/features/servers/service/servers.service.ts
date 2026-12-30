@@ -10,7 +10,11 @@ import {
   SseEventType,
 } from "@repo/contracts";
 import { db } from "../../../common/db/index.js";
-import { DEFAULT_BLOCKED_PATHS, servers } from "../schema/servers.schema.js";
+import {
+  DEFAULT_BLOCKED_PATHS,
+  fileRevisions,
+  servers,
+} from "../schema/servers.schema.js";
 import { decryptSecret, encryptSecret, randomId } from "../../../common/crypto/index.js";
 import { AppError, NotFoundError } from "../../../common/errors/index.js";
 import { sseManager } from "../../../common/sse/sse-manager.js";
@@ -171,7 +175,9 @@ export class ServersService {
       })
       .run();
 
-    return ServersService.getById(id);
+    const created = ServersService.getById(id);
+    sseManager.broadcast(SseEventType.SERVER_STATUS_UPDATED, created);
+    return created;
   }
 
   static update(id: string, input: UpdateServerDto): ServerRecord {
@@ -229,12 +235,23 @@ export class ServersService {
       .where(eq(servers.id, id))
       .run();
 
-    return ServersService.getById(id);
+    const updated = ServersService.getById(id);
+    sseManager.broadcast(SseEventType.SERVER_STATUS_UPDATED, updated);
+    return updated;
   }
 
   static remove(id: string): void {
-    const res = db.delete(servers).where(eq(servers.id, id)).run();
-    if (res.changes === 0) throw new NotFoundError(`Server '${id}' not found`);
+    db.transaction((tx) => {
+      const res = tx.delete(servers).where(eq(servers.id, id)).run();
+      if (res.changes === 0) {
+        throw new NotFoundError(`Server '${id}' not found`);
+      }
+      tx.delete(fileRevisions).where(eq(fileRevisions.serverId, id)).run();
+    });
+    sseManager.broadcast(SseEventType.SERVER_STATUS_UPDATED, {
+      id,
+      action: "deleted",
+    });
   }
 
   static getExecutor(serverId: string): {

@@ -85,8 +85,22 @@ function computeFingerprint(config: StdioConnectionConfig): string {
 
 class StdioProviderPoolImpl {
   private readonly pool = new Map<string, PooledStdioEntry>();
-  private readonly pending = new Map<string, Promise<PooledStdioEntry>>();
+  private readonly pending = new Map<
+    string,
+    { promise: Promise<PooledStdioEntry>; fingerprint: string }
+  >();
+  private readonly generations = new Map<string, number>();
   private readonly lastStderr = new Map<string, string[]>();
+
+  private getGeneration(providerId: string): number {
+    return this.generations.get(providerId) ?? 0;
+  }
+
+  private bumpGeneration(providerId: string): number {
+    const next = this.getGeneration(providerId) + 1;
+    this.generations.set(providerId, next);
+    return next;
+  }
 
   private assertEnabled(): void {
     if (!CONFIG.ENABLE_STDIO_PROVIDERS) {
@@ -119,6 +133,10 @@ class StdioProviderPoolImpl {
   private scheduleIdle(providerId: string, entry: PooledStdioEntry, idleMs: number): void {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (entry.closed || this.pool.get(providerId) !== entry) {
+      return;
     }
     const effectiveIdle = Math.max(5_000, idleMs || CONFIG.STDIO_IDLE_TIMEOUT_MS);
     entry.lastUsedAt = Date.now();
@@ -147,10 +165,15 @@ class StdioProviderPoolImpl {
     }
 
     const inflight = this.pending.get(config.providerId);
-    if (inflight) {
-      return inflight;
+    if (inflight && inflight.fingerprint === fingerprint) {
+      const entry = await inflight.promise;
+      if (!entry.closed && entry.fingerprint === fingerprint) {
+        this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
+        return entry;
+      }
     }
 
+    const gen = this.getGeneration(config.providerId);
     const spawnPromise = (async (): Promise<PooledStdioEntry> => {
       this.lastStderr.set(config.providerId, []);
       const transport = new StdioClientTransport({
@@ -218,6 +241,7 @@ class StdioProviderPoolImpl {
           }),
         ]);
       } catch (err) {
+        entry.closed = true;
         await client.close().catch(() => {});
         await transport.close().catch(() => {});
         throw err;
@@ -225,16 +249,28 @@ class StdioProviderPoolImpl {
         if (timer) clearTimeout(timer);
       }
 
+      if (this.getGeneration(config.providerId) !== gen || entry.closed) {
+        entry.closed = true;
+        await client.close().catch(() => {});
+        await transport.close().catch(() => {});
+        throw new Error(
+          `stdio MCP process for '${config.providerId}' was cancelled while initializing`,
+        );
+      }
+
       this.pool.set(config.providerId, entry);
       this.scheduleIdle(config.providerId, entry, config.idleTimeoutMs);
       return entry;
     })();
 
-    this.pending.set(config.providerId, spawnPromise);
+    const pendingRecord = { promise: spawnPromise, fingerprint };
+    this.pending.set(config.providerId, pendingRecord);
     try {
       return await spawnPromise;
     } finally {
-      this.pending.delete(config.providerId);
+      if (this.pending.get(config.providerId) === pendingRecord) {
+        this.pending.delete(config.providerId);
+      }
     }
   }
 
@@ -347,6 +383,8 @@ class StdioProviderPoolImpl {
   }
 
   async evict(providerId: string): Promise<void> {
+    this.bumpGeneration(providerId);
+    this.pending.delete(providerId);
     const entry = this.pool.get(providerId);
     if (!entry) return;
     this.pool.delete(providerId);
@@ -360,8 +398,8 @@ class StdioProviderPoolImpl {
   }
 
   async shutdownAll(): Promise<void> {
-    const ids = Array.from(this.pool.keys());
-    await Promise.all(ids.map((id) => this.evict(id)));
+    const ids = new Set([...this.pool.keys(), ...this.pending.keys()]);
+    await Promise.all(Array.from(ids).map((id) => this.evict(id)));
   }
 }
 
