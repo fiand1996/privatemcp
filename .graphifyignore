@@ -1,0 +1,5 @@
+# Exclude monorepo config boilerplate so graph queries stay focused on code, SQL, tests, and docs
+package.json
+tsconfig*.json
+turbo.json
+pnpm-workspace.yaml

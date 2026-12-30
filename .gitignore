@@ -14,5 +14,9 @@ db-prod/
 *.db-wal
 *.db-shm
 *.log
-
 .DS_Store
+
+.agents
+
+# Graphify generated knowledge graph
+graphify-out/
